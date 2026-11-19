@@ -1,0 +1,1302 @@
+{
+  "recipes": [
+    {
+      "recipe_id": "16a0ef2c8401",
+      "title": "Stop materialising repeat_kv: run grouped-query attention as a reshaped bmm over 2 KV heads with 7 query rows each, so K and V are read once instead of being ex",
+      "signature": "kernel:attention:reshape|memory:kv_cache:reorder|runtime:attention_dispatch:delete",
+      "mechanism": "expand+contiguous on K and V writes and re-reads 7 copies of the KV cache every layer of every step; at a 384-token context that is 7 x 384 x 2 x 64 x 4 x 2 bytes per layer of pure waste, plus the allocations behind 98 aten::cat and 244 aten::copy_ calls per step. Folding the group dimension into the bmm M axis gives the same mathematical product with each K/V element read exactly once, and raises the bmm's arithmetic intensity from 1 to 7.",
+      "target_bottleneck": "attention span 709.8 ms plus the aten::copy_ / aten::cat traffic from expanding 2 KV heads to 14",
+      "preconditions": {
+        "device": "cpu",
+        "model": "14 q heads / 2 kv heads head_dim 64 (GQA group size 7)",
+        "dtype": "float32",
+        "batch_sizes": "[1, 4]",
+        "max_model_len": "2048"
+      },
+      "invariants": [
+        "numerics: each output element is the same length-T dot product over the same values; only which buffer the K element is read from changes, so results are unchanged up to ~1e-6 GEMM reassociation",
+        "guard: the grouped path asserts num_q_heads % num_kv_heads == 0 and group size 7 with head_dim 64; any other head configuration uses repeat_kv",
+        "the KV cache stays fp32 and stores exactly the same values at the same positions"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "606223f92bea665c-16a0ef2c8401991f-0",
+          "ratio": 1.3483492406238797,
+          "score": 1.350805456832995,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "184c070f7532",
+      "title": "Place all 494M fp32 weights in one contiguous huge-page-backed arena ordered by execution sequence so the per-step weight stream is a single linear DRAM walk in",
+      "signature": "memory:parameter_views:reorder|memory:weight_arena:cache|runtime:loader:prefetch",
+      "mechanism": "A decode step reads every weight exactly once; today those reads hop between ~169 independent allocations, so the hardware prefetcher restarts at each matrix and the 2 GB working set needs ~32K page translations per step, thrashing the L2 TLB. One execution-ordered arena on huge pages turns the step into a near-sequential 2 GB stream with ~1K translations, letting the stride-friendly prefetcher run ahead and lifting achieved GEMV bandwidth toward the measured 10.8 GB/s ceiling.",
+      "target_bottleneck": "weight streaming bandwidth during decode (5 GB/s of 11 GB/s achievable GEMV bandwidth)",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1",
+        "dtype": "float32",
+        "tensor_parallel_size": "1",
+        "model": "Qwen2.5-0.5B 24 layers hidden 896",
+        "max_model_len": "2048"
+      },
+      "invariants": [
+        "numerics unchanged: pure data movement, every tensor keeps dtype float32, shape, and element order; only the backing address changes",
+        "guard: if arena allocation or madvise fails, fall back to the stock parameter storages and the general path; checked once at load",
+        "guard: arena layout is keyed on the loaded config (24 layers, hidden 896, ffn 4864); any mismatch disables the arena"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "606223f92bea665c-184c070f7532460b-0",
+          "ratio": 1.467969811579968,
+          "score": 1.4706439342308817,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2bce65ba9bad",
+      "title": "Concatenate q/k/v into one [896,1152] weight and gate/up into one [896,9728] weight at load time so each decode step issues 97 instead of 169 matmuls, each stre",
+      "signature": "kernel:attention_projection:fuse|kernel:mlp:fuse|memory:linear_weights:repack",
+      "mechanism": "Three separate projections re-read the same activation vector and pay three dispatches, three kernel prologues and three short weight streams; one fused GEMM reads the activation once from L1 and issues a single long sequential weight stream, which both removes 72 dispatches per step and gives the prefetcher a 35 MB contiguous run in the MLP instead of two 17 MB runs with a gap.",
+      "target_bottleneck": "aten::mm + aten::addmm (121 ms of 154 ms device time per step) and per-op dispatch",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "pytorch-eager",
+        "dtype": "float32",
+        "model": "Qwen2ForCausalLM 14 q heads / 2 kv heads head_dim 64",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics unchanged: each output column is computed from the identical weight column and the identical accumulation length; row-order concatenation does not reassociate any reduction",
+        "guard: the fused path asserts the config has q/k/v biases and no gate/up bias; any other module shape falls back to the unfused per-projection path",
+        "slicing uses narrow() views, never copies, so the SiLU and o_proj inputs are bit-identical"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "606223f92bea665c-2bce65ba9baddae6-0",
+          "ratio": 1.3754951986625055,
+          "score": 1.378000865221825,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2e8068b7bbf8",
+      "title": "Slice the hidden state to the final position of each sequence before the LM head during prefill, so the 136M-parameter head runs on B rows instead of all prompt",
+      "signature": "graph:prefill_forward:prune|scheduler:prefill_step:reorder",
+      "mechanism": "Decoding only ever consumes the logits of the last prompt position, yet a naive prefill computes 2*T*136M FLOP of LM head for all T positions. At the b1 mean prompt of ~224 tokens that is 61 GFLOP, about 640 ms at the measured 94.8 GFLOP/s dense peak and more in practice; at b4 with 480 total positions it is 129 GFLOP, roughly 1.4 s. Taking the last row first removes that work entirely without touching any value that is kept.",
+      "target_bottleneck": "prefill compute -- the term nobody has moved: b1 prefill is ~3.5 s against a 1691 ms floor and b4 prefill is ~7 s against 3624 ms, together the whole kernel-inefficiency gap",
+      "preconditions": {
+        "device": "cpu",
+        "scenario": "b1_chat prompt 64-384, b4_batch prompt 48-192",
+        "sampling": "greedy",
+        "model": "vocab 151936 hidden 896 tied embeddings True",
+        "max_new_tokens": "16"
+      },
+      "invariants": [
+        "numerics: the retained last-position logits are produced by the identical weight rows and the identical K=896 reduction; only the GEMM M dimension changes, so reassociation is at most ~1e-6 relative",
+        "guard: the engine asserts that nothing downstream consumes non-final prefill logits (no logprob return path, no speculative draft); if a request asks for full logits the general path computes them all",
+        "off_eos is unaffected because EOS is decided from the final-position logits only"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "606223f92bea665c-2e8068b7bbf84971-0",
+          "ratio": 1.2715244806156079,
+          "score": 1.2738407492391064,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "359f4acaf224",
+      "title": "Force batch-4 decode through a single [4,896] GEMM per projection instead of four per-sequence GEMVs, so each weight matrix is streamed once for the whole locks",
+      "signature": "kernel:attention:batch|kernel:projections:batch|memory:kv_cache:reorder|scheduler:batch_assembly:coalesce",
+      "mechanism": "At batch 4 the step costs 7.7x what batch 1 costs although the weight bytes are identical, which is the signature of the batch dimension being walked in Python: each sequence re-streams all 2 GB of weights and the attention does per-sequence selects (2019 aten::select and 2827 aten::as_strided per step). Stacking the four token vectors into one matrix makes arithmetic intensity 4x and turns four weight streams into one, so the b4 decode step should converge on the b1 decode step time.",
+      "target_bottleneck": "b4_batch weight streaming at 1 GB/s (13% of the 10.8 GB/s GEMV ceiling) -- the single largest kernel-inefficiency term",
+      "preconditions": {
+        "device": "cpu",
+        "batch_sizes": "[1, 4]",
+        "scenario": "b4_batch all requests start together and share one remaining-step count",
+        "sampling": "greedy",
+        "ignore_eos": "True",
+        "dtype": "float32"
+      },
+      "invariants": [
+        "numerics: each row of the batched GEMM performs the same K=896 dot product in the same per-row order as the GEMV did; a different blocking may reassociate within a row at ~1e-6 relative, inside the gate",
+        "guard: the batched path runs for any B >= 1 including off_batch8; it checks only that all active sequences are at the same decode step, and falls back to the per-sequence path for a ragged batch (off_eos early exits)",
+        "KV cache preallocation is sized by max_model_len=2048 and asserts prompt+new <= 2048, else the dynamic-growth path runs"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "606223f92bea665c-359f4acaf2242641-0",
+          "ratio": 1.4040290895839402,
+          "score": 1.4065867348170922,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b23f521a88a9",
+      "title": "Branch from the single-threaded eager ancestor and use the three idle cgroup CPUs purely as weight prefetchers that fault the next layer's pages ahead of the co",
+      "signature": "memory:weight_arena:schedule|runtime:engine_step:pin|runtime:prefetcher:overlap",
+      "mechanism": "The lineage took the route of making the one thread's ops bigger. The route not taken: the measurement says 4 CPUs are granted and 1 is used, and the gap between 8 and 11.4 GB/s is latency the compute thread stalls on. A sibling thread that does nothing but read-touch the next layer's weights converts those stalls into hits without executing a single floating-point operation, so every reduction stays exactly where it was. This is scheduling and host-side work, which the contract explicitly allows.",
+      "target_bottleneck": "weight streaming at 8 GB/s of the 11.4 GB/s roof -- memory latency the single compute thread cannot hide on its own",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1",
+        "cpus_granted": "4",
+        "dtype": "float32",
+        "engine": "pytorch-eager",
+        "tensor_parallel_size": "1",
+        "batch_sizes": "[1, 4]"
+      },
+      "invariants": [
+        "numerics bit-identical: the prefetcher performs read-only loads and discards them; it executes no arithmetic and writes no tensor, so no reduction order, no dtype and no value can change",
+        "torch.set_num_threads(1) is kept explicitly so no intra-op parallelism is introduced and the declared threads=1 compute fact still holds",
+        "guard: the prefetcher is started only if the cgroup reports more than one available CPU and the weight arena is contiguous; otherwise it is never spawned and behaviour is exactly the single-thread baseline"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "209cca717bcaec26-b23f521a88a951ae-0",
+          "ratio": 1.424254492843267,
+          "score": 1.4211624488956316,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "e9248b8eb72d",
+      "title": "Replace the per-head Python attention with a preallocated ring-buffer KV cache and one batched bmm over all heads, deleting ~2019 select and ~2827 as_strided ca",
+      "signature": "kernel:attention:batch|memory:kv_cache:preallocate|runtime:attention:devectorize_python",
+      "mechanism": "I am leaving the mlp/weight-streaming term alone and taking attention, which carries 648 ms of critical-path headroom and essentially all of the 4846 select/as_strided calls per step. Those calls are pure index arithmetic at ~0.6-1.1 us each: 3800 us/step of dispatch for zero bytes moved. A contiguous preallocated cache lets the whole layer's attention be three kernels, and GQA via reshape avoids materialising a 7x copy of K and V, which at a 1200-token context is the difference between a sequential read and the 3.0 GB/s gather figure.",
+      "target_bottleneck": "attention (648 ms end-to-end headroom) and the small-kernel tax -- a different term from the mlp/mm line the parent moved",
+      "preconditions": {
+        "q_heads": "14",
+        "kv_heads": "2",
+        "head_dim": "64",
+        "max_model_len": "2048",
+        "device": "cpu",
+        "threads": "1",
+        "batch_sizes": "[1, 4]"
+      },
+      "invariants": [
+        "numerics unchanged: the same dot products in the same per-head order; reshaping q for GQA does not change which k vector each q row meets",
+        "softmax is computed over the same slice with the same max-subtraction, so values are bit-identical",
+        "guard: ring buffer is sized to max_model_len=2048 and the code asserts position < 2048 before writing; on overflow or on any request longer than the buffer the engine falls back to the concatenating cache"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "209cca717bcaec26-e9248b8eb72d5c7f-0",
+          "ratio": 1.4334321228388314,
+          "score": 1.4303201543373862,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ee318eef83a9",
+      "title": "Fix off_long (prompts 900-1200) with a chunked prefill and a context-tiled attention that keeps the KV read sequential instead of degrading into the 3.0 GB/s ga",
+      "signature": "kernel:attention:tile|memory:kv_cache:relayout|scheduler:prefill:chunk",
+      "mechanism": "At 1200 tokens the attention score matrix per head is 1200 floats and the KV slice is 1200*64*4 = 307 KB per head per tensor; if the cache is laid out position-major with per-head strides, reading it is a strided access that the measurements price at 21.3 GB/s, or worse a gather at 3.0 GB/s. Tiling over context with an online softmax keeps each tile in L2 and makes the read sequential, and chunking the prefill bounds the MLP intermediate so it never spills. This targets the off-spec leg explicitly and may cost a little on the declared short-prompt shapes.",
+      "target_bottleneck": "off_long off-spec leg: long-context prefill and attention, where the KV cache and the MLP intermediate blow past cache and the layout costs bite",
+      "preconditions": {
+        "max_model_len": "2048",
+        "offspec_prompt_len": "900-1200",
+        "kv_heads": "2",
+        "head_dim": "64",
+        "dtype": "float32",
+        "device": "cpu",
+        "threads": "1",
+        "batch_sizes": "[1, 4]"
+      },
+      "invariants": [
+        "numerics: online softmax with a running max and running sum is algebraically the same softmax; the rescaling introduces fp32 reassociation of ~1e-6, inside the 1e-4 gate, and the tile order is fixed at 0..n so it is reproducible",
+        "guard kept: the position bound against max_model_len=2048 is retained and asserted before every KV write; a request longer than that still takes the general path and is not silently truncated",
+        "chunking is skipped when the prompt is under one chunk, so declared-shape prefill behaviour is unchanged"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "209cca717bcaec26-ee318eef83a98b4d-0",
+          "ratio": 1.4724607633611138,
+          "score": 1.469264064025174,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "fa33f03eb41e",
+      "title": "Delete the batch-1 special-case decode path and route b1 through the generic [M,896] batched path with M=1, removing a whole duplicate implementation at no meas",
+      "signature": "memory:activation_arena:unify|runtime:decode_step:delete|runtime:dispatcher:simplify",
+      "mechanism": "b1_chat already runs at 113% of the analytical floor and is purely weight-streaming-bound; the step is 97 mm calls at ~1058 us each, and the GEMM with M=1 reads exactly the same bytes as a GEMV. The batch-1 path therefore cannot be buying anything the generic path does not already get, and keeping it means every future change to the layer must be made and tested twice. Deleting it is free speed-wise and removes the branch that most often goes stale.",
+      "target_bottleneck": "code-path proliferation: two decode implementations, only one of which is exercised by b4_batch",
+      "preconditions": {
+        "batch_sizes": "[1, 4]",
+        "device": "cpu",
+        "threads": "1",
+        "dtype": "float32",
+        "sampling": "greedy",
+        "fast_path_batch": "1..16"
+      },
+      "invariants": [
+        "numerics: M=1 through the generic GEMM must produce values within 1e-4 of the deleted path; this is verified on b1_chat, which is the scenario that proves the deleted path was not load-bearing",
+        "guard kept: the generic path's shared-remaining-step and dtype assertions remain; nothing that protects correctness is removed, only a performance branch",
+        "if the generic path with M=1 measures slower than the deleted path by more than the +-0.4% scatter, the deletion is reverted rather than accepted"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "209cca717bcaec26-fa33f03eb41e79a0-0",
+          "ratio": 1.4026313267625696,
+          "score": 1.399586226517864,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "61215a40c64e",
+      "title": "Replace the per-op thread pool with a persistent spin-barrier worker pool pinned to the four cgroup CPUs that splits every packed GEMM by disjoint output row bl",
+      "signature": "kernel:packed_gemm:partition|memory:activation_workspace:cache|runtime:worker_pool:overlap",
+      "mechanism": "The earlier row-partition attempt reached 1.47x but not past it; the suspect is that it paid a thread-pool wake per GEMM. With 97 mm calls per step and four wakes each, a futex round trip of tens of microseconds is milliseconds per step, which is the same order as the win. A persistent pool that never sleeps turns the synchronisation cost into a handful of cache-line transfers. Four concurrent sequential read streams is the configuration the 128.5 GB/s copy number was measured in, so the weight sweep should move from 11 GB/s toward the multi-stream regime. Splitting on output rows means every ",
+      "target_bottleneck": "mlp | single-stream weight bandwidth, 11 GB/s of a 128 GB/s copy roof (2597 ms end-to-end headroom)",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1",
+        "cgroup_cpus": "4",
+        "engine": "pytorch-eager",
+        "dtype": "float32",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics bit-identical: no reduction is split, only disjoint output rows are assigned to threads",
+        "runtime guard: if sched_setaffinity or pool startup fails, or if fewer than 2 CPUs are visible, every GEMM runs on the calling thread exactly as today",
+        "spin workers are parked after a spin budget so off-spec long prefills do not burn CPU against the compute thread",
+        "torch.set_num_threads(1) is kept so no nested parallelism appears inside the per-block mm"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "8cf93220d5c15bfb-61215a40c64ec8f2-2",
+          "ratio": 1.0492396883547124,
+          "score": 1.5495934450558435,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "1c4ef5eecfd0",
+      "title": "Cut the cost of each pool handshake: replace the spin barrier with a cache-line-padded sense-reversing ticket barrier over precomputed work descriptors, with th",
+      "signature": "memory:weight_arena:pin|runtime:worker_pool:precompute|runtime:worker_pool:replace",
+      "mechanism": "The pool already beat the per-op thread pool by removing futex wakes; what is left is the barrier itself plus the per-call Python work of describing the job. A padded sense-reversing barrier is a handful of cycles instead of a contended cache line ping-pong, and caching the descriptors by shape means a GEMM dispatch is a pointer store rather than a dict build.",
+      "target_bottleneck": "mlp | residual synchronisation cost of ~97 barriers x 4 workers per decode step",
+      "preconditions": {
+        "device": "cpu",
+        "cpus_granted": "4.0",
+        "worker_threads": "4",
+        "engine": "pytorch-eager",
+        "mm_calls_per_step": "97"
+      },
+      "invariants": [
+        "numerics unchanged: synchronisation only, no arithmetic touched",
+        "descriptors are cached keyed by (shape, worker_count) and rebuilt on a miss, so any off-spec shape is correct, merely one build slower on its first step",
+        "if affinity or mlock is refused by the cgroup, the pool starts anyway with the previous barrier"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "a225903acb61e4db-1c4ef5eecfd0f12d-3",
+          "ratio": 1.0138896400269835,
+          "score": 1.5711167401958424,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "21cb5ffe33a4",
+      "title": "Add explicit software prefetch chains inside each pooled GEMM worker \u2014 four independent prfm cursors per worker running a tuned distance ahead of the FMA stream",
+      "signature": "kernel:packed_gemm:prefetch|runtime:autotune:tune",
+      "mechanism": "The proven prefetch-helper recipe showed the gap between 8 and 11.4 GB/s is latency the compute thread stalls on; the pool recipe showed four streams help. Prefetching inside the compute loop combines both without spending a core: each worker keeps several outstanding cache-line requests so the FMA pipeline never waits on a miss, and multiple chains keep more MSHRs busy than the hardware stride prefetcher will issue on its own.",
+      "target_bottleneck": "mlp | memory latency the compute threads cannot hide (weight streaming at 11 GB/s of a 128.5 GB/s copy roof)",
+      "preconditions": {
+        "device": "cpu",
+        "arch": "Neoverse-V2",
+        "cpus_granted": "4.0",
+        "worker_threads": "4",
+        "dtype": "float32",
+        "weight_bytes_per_step": "1.98 GB"
+      },
+      "invariants": [
+        "numerics unchanged: prefetch instructions have no architectural effect on values; the arithmetic loop is untouched",
+        "the tuned distance is chosen once at load from a fixed candidate set and frozen, so every request runs the same code path and timing is reproducible",
+        "if the extension cannot be built, the pool runs the current loop unmodified"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "a225903acb61e4db-21cb5ffe33a4f7f6-3",
+          "ratio": 1.0197072999905925,
+          "score": 1.5801317479410146,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2a1fe87f0143",
+      "title": "Leave decode weight streaming alone and take prefill: run every prefill projection and attention GEMM through the existing worker pool split by disjoint output ",
+      "signature": "kernel:prefill_gemm:partition|runtime:worker_pool:reuse|scheduler:prefill:chunk",
+      "mechanism": "Prefill is compute-bound, not memory-bound: at prompt 48-384 with batch 4 every projection is a real GEMM at 97 GFLOP/s on one core while three cores idle. Splitting by output tile is embarrassingly parallel and each output element keeps its entire K reduction on one thread, so the result is bit-identical to the single-thread prefill. This term is larger than anything the decode line has left and four attempts at it produced no commit, so the implementation must be the minimal one: reuse the pool that already exists.",
+      "target_bottleneck": "prefill compute | 3542 ms of b4_batch's 4588 ms floor and 1653 ms of b1_chat's, the largest term nobody in the lineage has moved",
+      "preconditions": {
+        "device": "cpu",
+        "cpus_granted": "4.0",
+        "worker_threads": "4",
+        "compute_roof": "97.0 GFLOP/s single thread",
+        "min_prompt_len": "48",
+        "max_prompt_len": "384",
+        "dtype": "float32"
+      },
+      "invariants": [
+        "numerics unchanged: output-tile partition means each element's K reduction is contiguous on one worker in the original order \u2014 no reassociation at all",
+        "chunking is applied for any prompt length including the off_long 900-1200 range; a prompt shorter than one chunk runs as a single chunk",
+        "if the pool is unavailable the prefill runs the existing single-thread path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "a225903acb61e4db-2a1fe87f01430f5b-3",
+          "ratio": 1.023719125242675,
+          "score": 1.5863484460543513,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6d30607980fc",
+      "title": "Collapse every remaining GEMM entry point \u2014 the old per-op thread pool, any single-thread fallback and the direct aten::mm call sites \u2014 into one pooled packed-G",
+      "signature": "graph:model_forward:reroute|kernel:packed_gemm:merge|runtime:thread_pool:delete",
+      "mechanism": "Each winning generation added a GEMM path and none removed the one it replaced; the per-op thread pool in particular is superseded and still present. One entry point means the single-thread case is the pooled case with worker_count=1 rather than a separate implementation, so there is exactly one place where accumulation order is defined \u2014 which is also the thing the correctness gate depends on.",
+      "target_bottleneck": "code-path proliferation in the GEMM layer | at least three ways a matrix multiply is issued, with only the pooled one on the measured path",
+      "preconditions": {
+        "device": "cpu",
+        "cpus_granted": "4.0",
+        "worker_threads": "4",
+        "mm_calls_per_step": "97",
+        "pool_type": "persistent_spin_barrier",
+        "dtype": "float32"
+      },
+      "invariants": [
+        "numerics unchanged: worker_count=1 through the unified entry must produce bit-identical results to the deleted single-thread path, checked before deletion",
+        "the fallback that protects unusual shapes is kept \u2014 it moves inside gemm_entry as a shape check that runs aten::mm, rather than being removed",
+        "b4_batch and off_batch8 both exercise the multi-worker branch and b1_chat exercises M=1, so all branches of the merged function are covered by graded requests"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "a225903acb61e4db-6d30607980fc8614-3",
+          "ratio": 1.0393356314166273,
+          "score": 1.610547681656182,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "afb6810ba622",
+      "title": "Stop the pool's spin workers from stealing CPU from the host: bound the spin to a fixed cycle budget then park on a futex, so Python-side and prefill phases get",
+      "signature": "runtime:worker_pool:assert|runtime:worker_pool:throttle|scheduler:wave_loop:gate",
+      "mechanism": "Five runnable threads on 4.0 cgroup CPUs means the host thread is descheduled whenever all four workers spin, which both inflates host stall and makes timing depend on the scheduler \u2014 exactly the signature of a 0.127 MAD across off-spec legs. A bounded spin keeps the fast path (next GEMM arrives within microseconds) free of futex cost while guaranteeing the host gets a core during the long host phases that dominate off-spec requests.",
+      "target_bottleneck": "off-spec dispersion and host stall | offspec_mad 0.127 and 739 ms of b4_batch host stall, both consistent with four spinning workers contending with the host thread for 4.0 cgroup CPUs",
+      "preconditions": {
+        "device": "cpu",
+        "cpus_granted": "4.0",
+        "worker_threads": "4",
+        "engine": "pytorch-eager",
+        "host_thread": "1",
+        "pool_type": "persistent_spin_barrier"
+      },
+      "invariants": [
+        "numerics unchanged: wait policy only; the row partition and accumulation order are untouched",
+        "the guard that every specialised path checks its facts is kept intact \u2014 nothing about shape dispatch changes here",
+        "the host thread is counted as worker 0 so the pool never runs more than 4 runnable threads, on any scenario including off_batch8"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "a225903acb61e4db-afb6810ba62298a7-3",
+          "ratio": 1.0339323244658254,
+          "score": 1.6021747526235945,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "0b397d9858ca",
+      "title": "Fuse the silu*mul activation and the residual add into the pooled GEMM epilogues so gate_up and down/o never write an intermediate the next kernel must re-read.",
+      "signature": "kernel:packed_gemm:fuse|memory:activation_buffers:cache",
+      "mechanism": "The gate_up GEMM produces a [M,9728] intermediate that aten::silu_ and aten::mul then re-read and re-write; at M=4 that is ~300 KB of pure traffic plus three kernel launches per layer. Computing silu(gate)*up inside the row-block loop while the accumulator is still in registers removes the intermediate entirely and removes 24 silu_, 24 mul and the matching add_ kernels per step. The residual add folded into the down/o epilogue removes another 48 passes over the hidden activation.",
+      "target_bottleneck": "mlp | extra activation passes and the 4230 sub-2us kernels per step that sit between the pooled GEMMs",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "pytorch-eager",
+        "ffn": "4864",
+        "hidden": "896",
+        "packed_gate_up": "true",
+        "dtype": "float32"
+      },
+      "invariants": [
+        "silu and the multiply are elementwise, so fusing them changes no reduction order; the GEMM accumulation order is untouched",
+        "residual add is applied once per output element in the same order as the separate kernel",
+        "fallback: if the epilogue id is unknown the worker runs the plain GEMM and the caller issues the original aten ops"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "e7d1ba478ae145e5-0b397d9858ca1d3e-4",
+          "ratio": 1.0182385711605364,
+          "score": 1.639921770155505,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "613d14b85c1a",
+      "title": "Delete the chunked-prefill special case now that prefill projections and attention GEMMs run through the pooled tiled path: one prefill implementation whose chu",
+      "signature": "graph:prefill:simplify|scheduler:chunk_policy:simplify",
+      "mechanism": "The off_long fix added a chunked prefill; the later win routed all prefill GEMMs through the pool with a fixed chunk. Both now tile the prompt, and the long branch's only real content is a different chunk constant. Collapsing them to one loop whose chunk is min(prompt_len, static_chunk) removes a branch class that nothing re-tests at the declared prompt lengths, and makes the off_long leg exercise exactly the code the scored legs exercise.",
+      "target_bottleneck": "code-path proliferation | two prefill implementations (chunked long path from the off_long fix, pooled tiled path from the prefill-pool win) with overlapping responsibilities",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "pytorch-eager",
+        "prefill_pooled": "true",
+        "min_prompt_len": "48",
+        "max_prompt_len": "384",
+        "offspec_long_prompt": "900-1200"
+      },
+      "invariants": [
+        "the surviving loop reproduces both branches' accumulation orders because chunking the query axis never reassociates a reduction",
+        "kept guard: the context-length check that protects the KV ring and the max_model_len bound stays",
+        "off_long is the scenario that proves the deleted branch was not load-bearing: it must stay at or above 1.487x"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "e7d1ba478ae145e5-613d14b85c1a626b-4",
+          "ratio": 1.0135967691814054,
+          "score": 1.6324459267393086,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "a520b7e902bf",
+      "title": "Give each pooled worker several independent row cursors instead of one, so the machine has 8-16 outstanding weight streams rather than 4 and can hide more DRAM ",
+      "signature": "kernel:gemm_worker:vectorize|kernel:prefetch:overlap",
+      "mechanism": "A single row cursor per core issues a limited number of concurrent misses; the measured 11 GB/s per stream is far below what the core's miss queue can sustain. Walking 2-4 output rows simultaneously, each with its own accumulator and prefetch chain, multiplies the independent miss streams per core without changing any arithmetic: each output row is still a single-threaded dot product in k order.",
+      "target_bottleneck": "mlp | memory-level parallelism per core; 11 GB/s per stream against a 21 GB/s stride and 128 GB/s copy roof",
+      "preconditions": {
+        "device": "cpu",
+        "arch": "Neoverse-V2",
+        "engine": "pytorch-eager",
+        "cpus_granted": "4.0",
+        "decode_M": "1..8"
+      },
+      "invariants": [
+        "each output row is accumulated by one cursor in the original k order -- no reassociation at all",
+        "cursor count is a static per-shape constant, not data-dependent",
+        "fallback to one cursor when the row block is shorter than the cursor count"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "e7d1ba478ae145e5-a520b7e902bf6693-4",
+          "ratio": 1.010599116365024,
+          "score": 1.6276180639454756,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "5a4ee6fdcc9a",
+      "title": "Take the small-kernel tax the GEMM work never touched: 2497 kernels/step under 2 us costing 2591 us/step \u2014 fuse the entire non-GEMM residue of a layer (rmsnorm,",
+      "signature": "graph:decode_layer:reorder|kernel:layer_prologue:fuse",
+      "mechanism": "The per-kernel table shows 515 as_strided, 336 slice, 272 view, 146 mul and 151 empty calls per step: these move almost no bytes and exist only as dispatch. A single routine that reads the residual stream once, normalises, applies rope from the precomputed table and writes KV in place replaces hundreds of them per step and removes the intermediate tensors they allocate.",
+      "target_bottleneck": "dispatch | 2497 sub-2us kernels per step, 6% of device time and a much larger share of host time",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "pytorch-eager",
+        "layers": "24",
+        "dispatch_us_per_op": "2.357",
+        "head_dim": "64"
+      },
+      "invariants": [
+        "numerics unchanged: rmsnorm keeps its accumulation order over the 896 elements; rope uses the same precomputed table values, so each element sees the same two multiplies and one add",
+        "guard: the fused routine asserts hidden=896, head_dim=64 and contiguous layout, falling back to the aten chain otherwise \u2014 off-spec batch and length do not change these",
+        "no fast reciprocal or rsqrt approximation: the same division the reference performs"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "814a0f83fb55c46d-5a4ee6fdcc9a91d1-6",
+          "ratio": 1.0153806582187104,
+          "score": 1.6812614458473791,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "f1f395c6ec86",
+      "title": "Strip the last per-step aten ops (embedding index_select, select, as_strided_, unsqueeze_) by handing the C step routine raw weight and cache pointers once at l",
+      "signature": "graph:embedding_lookup:fuse|kernel:view_ops:eliminate|runtime:tensor_binding:cache",
+      "mechanism": "Every remaining aten call costs 2.357 us of dispatch plus a tensor object. index_select alone is 32 us/step across 3 calls and the view ops are pure index arithmetic that C can do for free. Binding pointers once at load makes the per-token Python work a single call with two integer arrays, which also shortens the host critical path the workers wait behind.",
+      "target_bottleneck": "wave / dispatch residue: 34 kernels and ~2.99e3 launches per token still crossing the dispatcher",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "pytorch-eager",
+        "dtype": "float32",
+        "model": "tied embeddings True"
+      },
+      "invariants": [
+        "the embedding gather reads the same rows of the same tied matrix and copies them unmodified",
+        "guard: pointer binding is invalidated and rebuilt if any tensor is reallocated; a stale binding falls back to the aten path",
+        "no numerics touched -- this is dispatch removal only"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "5136d820a453907b-f1f395c6ec86fe3d-7",
+          "ratio": 1.0265029239326744,
+          "score": 1.7258197900576104,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "fc95a69abbd2",
+      "title": "Repair the off-spec legs by widening what the fused per-layer C routine accepts -- batch 8 and 1200-position contexts should run fused, not fall back -- keeping",
+      "signature": "memory:workspace:preallocate|runtime:fused_layer_guard:reorder",
+      "mechanism": "The fused routine was built against the declared facts, so shapes outside them take the slow general path -- which is precisely the pattern that shows up as a 1.513x worst leg next to a 1.68x declared win. Sizing the workspace from max_model_len and batch 8 at load, and making the guard a capacity test instead of a shape whitelist, puts every graded request on the fused path while the general path remains for anything that genuinely does not fit.",
+      "target_bottleneck": "off_long 1.513x and off_batch8 1.849x: off-spec shapes falling off the fused fast path the parent's win created",
+      "preconditions": {
+        "device": "cpu",
+        "max_model_len": "2048",
+        "offspec_case": "off_batch8 batch 8 prompt 24-64; off_long batch 1 prompt 900-1200; off_eos batch 2"
+      },
+      "invariants": [
+        "the general per-op path is kept and still runs whenever the capacity test fails -- no guard is deleted, one is generalised",
+        "the capacity test is evaluated from the actual request shape every step, not assumed from the declared facts",
+        "fused and general paths must produce identical bytes; this is checked at both batch 8 and context 1200"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "5136d820a453907b-fc95a69abbd23c71-7",
+          "ratio": 1.019172358284478,
+          "score": 1.7134951926570448,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "783755afbe10",
+      "title": "Take b4_batch's 738.8 ms host stall (17% of its wall, the only non-floor term left) by having the parked workers pre-stream layer 0's weight panels during the h",
+      "signature": "memory:packed_weight_arena:prefetch|scheduler:worker_pool:overlap",
+      "mechanism": "The host gap is dead DRAM time. The first descriptor of the next step is known statically, so a worker about to park can spend part of the gap pulling those lines into L2 at no cost to the host (it is memory traffic, not CPU work, and the host is not bandwidth-bound). This attacks the host-stall term without changing the park policy's spin budget, which three prior determinism attempts broke.",
+      "target_bottleneck": "host stall | 738.8 ms in b4_batch where the four workers are idle and DRAM is doing nothing while the host prepares the next step",
+      "preconditions": {
+        "device": "cpu",
+        "batch_sizes": "[1, 4]",
+        "threads": "4 cgroup CPUs",
+        "engine": "pytorch-eager"
+      },
+      "invariants": [
+        "prefetch-only: no worker writes anything while parked, so no result depends on whether the prefetch completed",
+        "the spin budget and wake order are untouched",
+        "bounded to 2 MB per worker so a long host gap cannot turn into a full arena sweep that evicts the KV cache"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager / t1",
+          "run": "t1-cpu-05b",
+          "case_id": "603ffbbd59bf386d-783755afbe1008c8-9",
+          "ratio": 1.0140707238159632,
+          "score": 1.75721183479454,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "26516fb2028a",
+      "title": "Run the whole fixed-length decode loop (all 16 or 6 steps, shared by the batch) inside one C call, so Python is entered once per request batch rather than once ",
+      "signature": "graph:decode_step_c:capture|runtime:stop_criteria:guard|scheduler:generate_loop:fuse",
+      "mechanism": "The scenario declares that every request in a batch starts together, stays for the whole decode and shares one remaining-step count with ignore_eos true, so the token loop has no data-dependent exit and nothing between steps needs Python: sampling is argmax, the next embedding is a gather from a table already in the arena, and the KV ring append is pure pointer arithmetic. Fusing all steps removes 15 of 16 (b1) or 5 of 6 (b4) host round trips entirely and lets the C side keep the residual buffer, the descriptor table and the prefetch state warm across steps.",
+      "target_bottleneck": "host stall (1356 ms, 30% of b4 wall) and wave (0.21 critical share)",
+      "preconditions": {
+        "ignore_eos": "True",
+        "max_new_tokens": "16",
+        "sampling": "greedy",
+        "batch_sizes": "[1, 4]",
+        "fast_path_loop": "fused_multistep",
+        "engine": "pytorch-eager-plus-c-kernels"
+      },
+      "invariants": [
+        "numerics unchanged: step k inside the fused loop performs exactly the step-k computation of the unfused loop, including the same KV ring positions",
+        "guard kept: the fused loop runs only when ignore_eos is true and all sequences share a remaining-step count; off_eos (ignore_eos false) falls back to the per-step Python loop which still checks EOS every token",
+        "the token buffer is written in step order and read back once, so the delivered artifact ordering is unchanged"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "ff6ff8b215ca61f4-26516fb2028a0b34-0",
+          "ratio": 1.1879961788074982,
+          "score": 2.0173255456692596,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "4ae7533651ab",
+      "title": "Pack the bf16-resident weights in exact microkernel panel order (K-major blocked panels, one panel per worker tile) so the decode stream is a pure sequential wa",
+      "signature": "kernel:packed_gemm:prefetch|memory:weight_arena:reorder|runtime:model_init:cache",
+      "mechanism": "The measured gap between 128.5 GB/s copy and 11.2 GB/s GEMV is latency and layout, not raw DRAM: a GEMV over a row-major [N,K] matrix with an accumulator per output row touches memory in a pattern closer to stride-16 (21.3 GB/s) than to copy. Pre-packing each weight into the exact order the microkernel consumes turns every GEMM into one monotone address walk, and four independent prefetch cursors keep enough misses in flight to cover DRAM latency. Pre-packing happens once at load, so the per-step cost is zero and the load_s objective rises only by the repack time.",
+      "target_bottleneck": "mlp / weight streaming bandwidth (11.2 GB/s GEMV vs 128.5 GB/s copy)",
+      "preconditions": {
+        "checkpoint_dtype": "bfloat16",
+        "device": "cpu",
+        "threads": "1",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "fast_path_layout": "prepacked_panels"
+      },
+      "invariants": [
+        "numerics unchanged: packing is a permutation of the same float values and the microkernel visits K in the same order, so every accumulation sequence is preserved",
+        "the packed layout is produced deterministically at load; no run-to-run variation in traversal order",
+        "if a tensor's shape is not divisible by the panel geometry the tail is handled by the existing unpacked kernel, same K order"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "ff6ff8b215ca61f4-4ae7533651ab6cc1-0",
+          "ratio": 1.2311082743717883,
+          "score": 2.0905338044672614,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "5133dc069539",
+      "title": "Place the whole weight arena in 2 MB transparent hugepages with 64-byte alignment and non-temporal activation stores, attacking the TLB and cache-pollution comp",
+      "signature": "kernel:packed_gemm:vectorize|memory:weight_arena:cache|runtime:model_init:prefetch",
+      "mechanism": "A 1.98 GB fp32 weight set walked with 4 KB pages needs ~484k TLB entries per step; the L2 TLB cannot hold a fraction of that, so every ~64 bytes of useful stream can carry a page-walk. 2 MB hugepages cut the entry count to ~1000, which fits. Separately, the activation outputs (896 or 4864 floats) are written once and read once soon after, while weight lines are never reused \u2014 marking weight loads non-temporal keeps the small hot activation working set resident instead of being evicted by a 1.98 GB stream. Both act on the gap between measured GEMV (11.2 GB/s) and copy (128.5 GB/s) without touch",
+      "target_bottleneck": "weight streaming bandwidth (GEMV 11.2 GB/s is 9% of the 128.5 GB/s copy rate)",
+      "preconditions": {
+        "device": "cpu",
+        "arch": "Neoverse-V2",
+        "dtype": "float32",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "fast_path_memory": "hugepage_arena"
+      },
+      "invariants": [
+        "numerics unchanged: no arithmetic, ordering, or dtype is touched; only the virtual-memory backing and cache hints change",
+        "if MADV_HUGEPAGE is unavailable or the allocation fails, the arena falls back to the normal allocator with identical layout",
+        "non-temporal hints are advisory and cannot alter stored values"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "ff6ff8b215ca61f4-5133dc069539f493-0",
+          "ratio": 1.1985131599272572,
+          "score": 2.0351843360043493,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6496b885e9bc",
+      "title": "Leave decode alone and parallelise prefill across the 4 cgroup CPUs by splitting every prefill GEMM on disjoint output tiles, since prefill is 77% of the b4_bat",
+      "signature": "kernel:packed_gemm:tile|runtime:prefill:reorder|scheduler:worker_pool:parallelize",
+      "mechanism": "Prefill dominates both floors (3549 of 4614 ms for b4, 1656 of 4487 for b1) and is the one phase that is compute-bound rather than bandwidth-bound: at 480 prompt tokens every projection is a real GEMM running at 96.8 GFLOP/s on one core while three granted cores idle. Splitting on disjoint output tiles is embarrassingly parallel, needs one barrier per layer and no reduction across workers, so each output element is computed by exactly one worker with exactly the same K-order accumulation as the serial kernel.",
+      "target_bottleneck": "prefill compute (b4 floor 3549 ms prefill vs 6x177 us decode; b1 floor 1656 ms prefill)",
+      "preconditions": {
+        "threads": "1",
+        "cpus_granted": "4",
+        "min_prompt_len": "48",
+        "max_prompt_len": "384",
+        "batch_sizes": "[1, 4]",
+        "device": "cpu",
+        "fast_path_prefill": "pooled_output_tiles"
+      },
+      "invariants": [
+        "numerics unchanged: the split is on the output (N) axis only, never on K, so no reduction is partitioned and no summation order changes; results are independent of how many workers ran",
+        "run-to-run reproducibility holds because tile ownership is a deterministic function of tile index, not of scheduling order",
+        "guard: if the cgroup grants fewer than 2 CPUs or pool creation fails, the serial prefill kernel runs unchanged"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "ff6ff8b215ca61f4-6496b885e9bc4379-0",
+          "ratio": 1.487954259690073,
+          "score": 2.5266816446103793,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "92579035f25d",
+      "title": "Keep every projection weight resident in bfloat16 and widen to float32 inside the GEMM microkernel, halving the 1.98 GB streamed per decode step bit-exactly bec",
+      "signature": "kernel:packed_gemm:vectorize|memory:weight_arena:compress|runtime:weight_loader:guard",
+      "mechanism": "The checkpoint is bfloat16 upcast to float32 at load, so the low 16 mantissa bits of every weight word are provably zero; storing the high half only is a lossless round trip. Decode is memory-bound at ~1.98 GB of weights per step, so halving resident weight bytes to ~0.99 GB halves the streamed bytes and therefore the step floor (176.9 us/step -> ~88 us/step), while the microkernel still accumulates in float32 with the same K-blocking, so every product and every partial sum is bit-identical to the fp32 path.",
+      "target_bottleneck": "mlp / weight streaming bandwidth (decode step is ceilinged by 11.2 GB/s GEMV)",
+      "preconditions": {
+        "checkpoint_dtype": "bfloat16",
+        "dtype": "float32",
+        "device": "cpu",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics unchanged: the bf16->f32 widening is exact for every stored word, verified at load by asserting (bits & 0xFFFF)==0 for all weight elements",
+        "accumulation order and K-blocking identical to the existing fp32 packed GEMM, so partial-sum rounding is unchanged",
+        "any weight tensor failing the lossless check keeps its fp32 copy and routes to the existing fp32 kernel"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "ff6ff8b215ca61f4-92579035f25dbb43-0",
+          "ratio": 1.1917090997040112,
+          "score": 2.023630422997319,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "163b88b4ae35",
+      "title": "Leave weight streaming alone and take attention: replace the per-head indexed KV path with a preallocated ring-buffer cache in [layer][kv_head][position][64] or",
+      "signature": "kernel:attention:batch|memory:kv_cache:preallocate|runtime:attention:eliminate",
+      "mechanism": "Decode attention reads a small amount of data but reads it badly: a per-head loop with select/as_strided and a torch.cat to append the new key and value turns a 300 KB sequential read into pointer chasing plus a full cache reallocation every step. A ring buffer with the new position written in place makes the K and V reads one contiguous run per head, and a single batched matmul over all 14 heads and all sequences replaces dozens of tiny ops whose cost is dominated by being ops. Weight streaming is untouched; this attacks the component the critical-path replay says still carries 70.9 ms.",
+      "target_bottleneck": "attention (70.9 ms end-to-end headroom) and the indexing/gather tax \u2014 gather runs at 3.0 GB/s, 2% of copy, so any indirection in the KV read is 40x more expensive per byte than a sequential walk",
+      "preconditions": {
+        "device": "cpu",
+        "max_model_len": "2048",
+        "kv_heads": "2",
+        "head_dim": "64",
+        "layers": "24",
+        "batch_sizes": "[1, 4]",
+        "model": "Qwen2.5-0.5B"
+      },
+      "invariants": [
+        "numerics unchanged: scores are the same dot products accumulated over the same key order; only the address arithmetic changes",
+        "softmax denominator summed over positions in ascending index order in every path, so the combine order is fixed",
+        "guard checks seq_len <= max_model_len (2048) before using the ring slab; longer contexts raise and take the general path, and off_long at 1200 fits"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "2d376c3db53b0fc0-163b88b4ae35cb79-1",
+          "ratio": 1.1397318952363586,
+          "score": 2.879739659470707,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "34b23674eeb8",
+      "title": "Move the whole wave \u2014 admission, prefill, all decode steps and sampling for every request in the batch \u2014 behind one C entry point with all buffers bound once, s",
+      "signature": "memory:wave_buffers:preallocate|runtime:detokenise_bookkeeping:eliminate|scheduler:wave:fuse",
+      "mechanism": "The scenario states every request starts together, stays for the whole decode and shares one remaining-step count, so the wave has no data-dependent control flow at all: its entire schedule is a function of batch size and prompt lengths, both known at admission. That means the scheduler's per-phase Python work \u2014 buffer binding, step accounting, output accumulation \u2014 is pure overhead that can be hoisted out of the loop and executed once. The decode-loop fusion proved the mechanism at the token level (1.19x); the wave level is the next enclosing scope, and the replay still attributes 103.9 ms to",
+      "target_bottleneck": "wave (0.17 critical share, 103.9 ms end-to-end headroom) \u2014 the scheduler layer is the largest component nothing has attacked; decode fusion took the token loop but left wave-level bookkeeping in Python",
+      "preconditions": {
+        "device": "cpu",
+        "batch_sizes": "[1, 4]",
+        "max_new_tokens": "16",
+        "ignore_eos": "True",
+        "sampling": "greedy",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "scenario_requests_start_together": "True"
+      },
+      "invariants": [
+        "numerics unchanged: the fused wave executes the same phases in the same order with the same kernels",
+        "guard at wave entry tests batch size, shared step count, ignore_eos and that all prompt lengths fit the preallocated arena; if any test fails the Python per-phase scheduler runs the wave",
+        "off_eos (ignore_eos False) fails the shared-step-count test and takes the general path, so EOS semantics are untouched"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "2d376c3db53b0fc0-34b23674eeb872fc-1",
+          "ratio": 1.0582292620947293,
+          "score": 2.673808452324339,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "7050926f33e3",
+      "title": "Make the fused C path shape-generic for batch 8 and short prompts so off_batch8 stops falling back, and pin the parallel partition to a shape-derived plan so th",
+      "signature": "kernel:reduction:reorder|runtime:fused_decode_loop:generalize|scheduler:partition_plan:precompute",
+      "mechanism": "Two defects share one fix. First, the fused path was sized against batch 1 and 4 with prompts 48-384, so batch 8 at prompt 24-64 either falls back or runs with a tile plan whose tiles are smaller than the barrier cost; sizing scratch at admission and choosing serial execution below a minimum tile size makes the fast path cover the off-spec shapes on their own terms. Second, any output-tile split introduces the question of whether the answer depends on scheduling; forcing every float accumulation to complete inside one worker and merging only in ascending worker id removes that question structu",
+      "target_bottleneck": "off-spec generality and reproducibility: off_batch8 at 2.614x runs below the declared 2.527x-adjacent legs because its shapes miss the specialised sizing, and the parallel reduction added by the prefill pool is the newest reproducibility hazard the gate can fail on",
+      "preconditions": {
+        "offspec_scenario": "off_batch8",
+        "offspec_batch": "8",
+        "offspec_prompt_len": "24-64",
+        "device": "cpu",
+        "cgroup_cpus": "4",
+        "max_model_len": "2048",
+        "sampling": "greedy"
+      },
+      "invariants": [
+        "numerics unchanged and reproducible: no float is ever summed across workers; the merge is over disjoint output ranges in ascending worker order",
+        "KEPT GUARDS: the fact tests on dtype, layer count, hidden/ffn dims and max_model_len all remain; only the batch and prompt-length bounds are widened, and a shape outside the widened bounds still falls back to the general path",
+        "a one-time self-check at load compares the parallel kernel against the serial kernel on a fixed random vector and refuses the parallel path on any mismatch"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "2d376c3db53b0fc0-7050926f33e356b0-1",
+          "ratio": 1.05492126355169,
+          "score": 2.6654501931252432,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "a3d1a1a7a97d",
+      "title": "Extend the 4-core output-tile worker pool that already parallelises prefill into the decode step, splitting every decode projection and MLP GEMM on disjoint out",
+      "signature": "kernel:decode_gemm:parallelize|memory:weight_arena:reorder|runtime:worker_pool:reuse",
+      "mechanism": "A single-thread GEMV sustains 11.2 GB/s, only 9% of the 128.5 GB/s copy rate, because one core cannot keep enough outstanding cache-line requests to cover DRAM latency; three of the four granted CPUs sit idle during every decode step while one core walks 1.98 GB. Splitting each weight matrix on disjoint output-row tiles gives each core its own sequential cursor through its own panel range, quadrupling memory-level parallelism without any cross-core communication: each tile owns a private slice of the output vector, so there is no reduction at all. The prefill pool already exists and is proven ",
+      "target_bottleneck": "mlp / decode weight streaming (410 ms end-to-end headroom; b1 streams at 22 GB/s, b4 at 4 GB/s, against a 128.5 GB/s copy rate)",
+      "preconditions": {
+        "device": "cpu",
+        "cgroup_cpus": "4",
+        "tensor_parallel_size": "1",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "checkpoint_dtype": "bfloat16",
+        "sampling": "greedy"
+      },
+      "invariants": [
+        "numerics unchanged: each output row is computed by exactly one worker with the same K-loop order as the serial kernel, so no cross-core reduction and no float combine-order change",
+        "runtime guard checks cgroup CPU count >= 2 and matrix N divisible into the tile plan; otherwise the serial single-core kernel runs",
+        "off-spec shapes (batch 8, 1200-token context) use the same M-generic routine with a recomputed tile plan, never a different arithmetic path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ cpu / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "2d376c3db53b0fc0-a3d1a1a7a97d8c4e-1",
+          "ratio": 1.0860156068950029,
+          "score": 2.744015699702005,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "4e93c5fd93d3",
+      "title": "Concatenate q/k/v into one weight matrix and gate/up into another at load time, so each layer issues four large GEMMs per decode step instead of seven, each rea",
+      "signature": "kernel:decode_layer:fuse|memory:weight_loader:cache|runtime:worker_pool:reorder",
+      "mechanism": "The hidden activation is read once per GEMM; with seven GEMMs it is read seven times per layer and each read is a fresh pass over the output tiling loop. Fusing q/k/v and gate/up gives one activation pass per fused matrix, 4 barriers per layer instead of 7 in the parallel pool, and a longer sequential weight run per call, which is exactly the shape the measured 27.8 GB/s copy rate rewards.",
+      "target_bottleneck": "mlp + attention projection streaming: seven separate matrices per layer means seven stream starts and seven activation re-reads of the same 896-element hidden vector",
+      "preconditions": {
+        "device": "cpu",
+        "checkpoint_dtype": "bfloat16",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "static_shapes": "hidden 896, ffn 4864, 14 q heads / 2 kv heads, head_dim 64"
+      },
+      "invariants": [
+        "each output element is computed by the same dot product over the same k range in the same order as before; concatenation only changes where rows live",
+        "guard: the fused layout is built only when all three projection shapes match the Qwen2 static facts; any other config keeps the unfused matrices",
+        "token_ids identical to reference, including bias handling for q/k/v biases which are concatenated in the same row order"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "db686309d00f24a2-4e93c5fd93d33fce-3",
+          "ratio": 1.0143386034631101,
+          "score": 2.9210311045248494,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "beb2cca5b219",
+      "title": "Delete the hugepage plus non-temporal-store allocator special case and keep a single plain 64-byte-aligned packed arena, on the hypothesis that panel packing al",
+      "signature": "memory:weight_arena:eliminate|runtime:init:simplify",
+      "mechanism": "The hugepage win (1.20x) was measured against a parent whose arena was fp32 and row-major; the arena is now bf16 and panel-packed, which halves the bytes and makes the walk sequential, so the TLB pressure that motivated hugepages is roughly a quarter of what it was. If b1 still streams at 219% of the GEMV ceiling after removal, the hugepage path was not load-bearing and three branches plus their fallbacks can go.",
+      "target_bottleneck": "accreted special cases in the memory layer: three separate layout mechanisms (panel packing, hugepages, non-temporal activation stores) were each committed on top of a different parent and none has been re-tested against the current kernel",
+      "preconditions": {
+        "device": "cpu",
+        "checkpoint_dtype": "bfloat16",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "arena": "panel-packed bf16"
+      },
+      "invariants": [
+        "removing hugepages and non-temporal stores cannot change any computed value: page size and store temporality are not architecturally visible to arithmetic",
+        "guard kept: the alignment assertion on the arena base pointer stays, because the microkernel's aligned loads depend on it",
+        "token_ids identical to reference"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "db686309d00f24a2-beb2cca5b2190e20-3",
+          "ratio": 1.0281186452371398,
+          "score": 2.9607140373306855,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "bff3ac0d47d2",
+      "title": "Lay the whole 24-layer bf16 weight set out as one layer-major contiguous arena and drive the decode step with a single monotone prefetch cursor that runs ahead ",
+      "signature": "graph:layer_loop:fuse|kernel:decode_step:prefetch|memory:weight_arena:reorder",
+      "mechanism": "The arena is already panel-packed, but each of the 168 matrices per step is a separate base pointer, so the prefetcher retrains 168 times per step and each retrain costs the first few cache lines at load latency rather than stream bandwidth. One monotone cursor over a layer-major arena makes the entire step a single sequential walk, which is the access pattern that measures 27.8 GB/s rather than the 11.4 GB/s GEMV pattern.",
+      "target_bottleneck": "mlp / decode weight streaming: 168 arena segments per step (24 layers x 7 matrices) each restarting the hardware prefetcher, against an 11.4 GB/s GEMV ceiling",
+      "preconditions": {
+        "checkpoint_dtype": "bfloat16",
+        "device": "cpu",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "max_new_tokens": "16",
+        "static_layer_order": "24 layers executed in fixed order every step"
+      },
+      "invariants": [
+        "arithmetic and accumulation order unchanged; only the address at which each weight lives changes, and prefetch instructions are architecturally non-semantic",
+        "guard: if the single allocation fails (no contiguous 1 GB), the loader falls back to per-matrix allocations and the per-panel cursor",
+        "token_ids identical to reference"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "db686309d00f24a2-bff3ac0d47d2e2cf-3",
+          "ratio": 1.0108759751113818,
+          "score": 2.9110596363343695,
+          "delivered": [
+            "compiled_kernel",
+            "prefetch",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6fdb1769dbd1",
+      "title": "Register-tile the decode microkernel over the batch dimension (M=1..8 held in registers) so each bf16 weight panel is loaded once and reused for every sequence,",
+      "signature": "kernel:decode_gemm_microkernel:vectorize|memory:activation_staging:reorder|scheduler:decode_step:fuse",
+      "mechanism": "At batch 4 the arena is currently swept once per sequence (or the M loop sits outside the panel loop), so 988 MB of bf16 weights crosses DRAM four times per step. Holding M accumulators in registers while a panel is resident in L1 turns the step into one arena sweep whose arithmetic intensity is 4x higher; the step becomes bounded by the same single sweep that b1 already pays.",
+      "target_bottleneck": "mlp / decode weight streaming at batch 4 (4 GB/s sustained vs 11.4 GB/s GEMV ceiling; b4 step 481 ms vs b1 73.4 ms for identical weight bytes)",
+      "preconditions": {
+        "batch_sizes": "[1, 4]",
+        "checkpoint_dtype": "bfloat16",
+        "device": "cpu",
+        "threads": "1",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "hidden": "896",
+        "max_new_tokens": "16"
+      },
+      "invariants": [
+        "numerics unchanged: each output element is still the same K-length fp32 reduction in the same fixed panel order, independent of M",
+        "runtime guard: if M exceeds the compiled register-tile maximum the kernel loops over M-blocks of the maximum tile, never falling back to a different reduction order",
+        "off-spec batch sizes (off_batch8, off_eos b2) take the same M-blocked path, so no new shape fallback is introduced"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "594b69f1a96d8e45-6fdb1769dbd1ca99-4",
+          "ratio": 1.019261176815371,
+          "score": 3.017740873903463,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "9a4b5ecc6264",
+      "title": "Fuse gate, up, SiLU and down into one layer-local pass that blocks the 4864-wide intermediate into L1-sized tiles, so the FFN intermediate is never written to o",
+      "signature": "kernel:down_proj:reorder|kernel:mlp:fuse|memory:mlp_scratch:remove",
+      "mechanism": "down_proj is currently a separate GEMM that re-reads the 4864-element intermediate after gate/up has written it. Tiling the intermediate and letting down_proj consume each tile while it is still in L1 removes that round trip and, more importantly, turns down_proj's K loop into a consumer of data already in cache, so the only DRAM traffic in the MLP is the weight stream itself.",
+      "target_bottleneck": "mlp (356 ms end-to-end headroom, the largest single component) \u2014 the 4864-element intermediate round trip and the second activation pass it forces",
+      "preconditions": {
+        "model": "Qwen2ForCausalLM ffn 4864 hidden 896",
+        "checkpoint_dtype": "bfloat16",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "batch_sizes": "[1, 4]",
+        "device": "cpu"
+      },
+      "invariants": [
+        "down_proj becomes a sum of partial products over intermediate tiles; the tile order and partial-sum combine order are derived from shape alone and fixed, so the fp32 result is bit-identical run to run",
+        "SiLU is computed on exactly the same fp32 inputs as before, with the same implementation, so no new approximation enters",
+        "if the tile plan cannot be built for an unusual ffn width the kernel falls back to the current three-GEMM path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "594b69f1a96d8e45-9a4b5ecc626492dd-4",
+          "ratio": 1.0161239453290245,
+          "score": 3.008452428603481,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ad7885236cfd",
+      "title": "Replace the monotone cursor with explicit PRFM prefetch instructions issued from inside the panel loop at a load-time-measured distance, so every cache line of ",
+      "signature": "kernel:panel_loop:prefetch|memory:arena_cursor:remove|runtime:load_time_autotune:cache",
+      "mechanism": "A hardware prefetcher ramps and retrains; explicit streaming prefetch at a fixed distance keeps a constant number of outstanding line requests regardless of panel boundary, converting the walk from latency-limited to bandwidth-limited. The cursor committed at x1.01 was a software approximation of this from outside the loop, one indirection away from the consuming load.",
+      "target_bottleneck": "mlp / decode weight streaming latency (GEMV 11.4 GB/s vs 27.8 GB/s copy; the gap is request concurrency, not DRAM)",
+      "preconditions": {
+        "checkpoint_dtype": "bfloat16",
+        "device": "cpu",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "arena_layout": "layer-major contiguous panel-packed",
+        "batch_sizes": "[1, 4]"
+      },
+      "invariants": [
+        "numerics unchanged: prefetch is non-architectural, it moves no value and changes no reduction order",
+        "the tuned distance is frozen into the arena cache header at pack time, so the same binary decisions are replayed run to run (reproducibility)",
+        "if the autotune probe fails or the header is absent, the kernel uses a fixed default distance rather than a measured one"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "594b69f1a96d8e45-ad7885236cfda9ea-4",
+          "ratio": 1.0144144280315155,
+          "score": 3.0033910367436865,
+          "delivered": [
+            "compiled_kernel",
+            "prefetch",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "fcee38d8aa38",
+      "title": "Use the Neoverse-V2 BF16 extension (BFDOT/BFMMLA) for prefill GEMMs with a two-term split of the fp32 activation into bf16 high and low halves, guarded by a bit",
+      "signature": "kernel:decode_panel_gemm:exclude|kernel:prefill_gemm:vectorize|runtime:numeric_gate:validate",
+      "mechanism": "The weight operand is exactly representable in bf16 because the checkpoint is bf16 \u2014 no weight error at all. The only error is in the activation, and splitting it into hi+lo bf16 terms reduces that to roughly fp32-level relative error while still running on the wide bf16 matmul datapath. Two passes at >=4x the fp32 FMA rate is still a net compute win on the phase that dominates both floors. The decode phase is untouched because it is memory-bound.",
+      "target_bottleneck": "prefill compute throughput \u2014 fp32 dense GEMM measures 97.9 GFLOP/s and prefill is 77% of the b4 floor; the BF16 matmul instructions offer several times that rate and the weights are already exactly bf16",
+      "preconditions": {
+        "device": "cpu",
+        "checkpoint_dtype": "bfloat16",
+        "min_prompt_len": "48",
+        "max_prompt_len": "384",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "isa": "armv9 bf16 extension"
+      },
+      "invariants": [
+        "the startup gate runs a real prefill through both kernels and compares delivered token_ids bitwise; the bf16 path is used only if they match, otherwise the engine runs the fp32 path for the whole process",
+        "accumulation is fp32 with a fixed two-pass order (hi then lo) and fixed kc blocking, so results are reproducible run to run",
+        "the fp32 prefill kernel is retained in full as the fallback and is what off-spec shapes outside the gated range use"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "07fdffe427243259-fcee38d8aa386daf-5",
+          "ratio": 1.0233604184075982,
+          "score": 3.0882365633635587,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ff122fa0adc7",
+      "title": "Add prompt-lookup speculative decoding with exact verification: draft 4 tokens per step from n-gram matches in the request's own prompt and verify them in one M",
+      "signature": "kernel:decode_step:batch|memory:kv_ring:rollback|runtime:verifier:validate|scheduler:draft_source:specialize",
+      "mechanism": "Decode is memory-bound: a step with M=1 and a step with M=5 read the same 988 MB of weights and differ only in FLOPs, which the device is 99% idle on. Verifying k drafted tokens in one pass therefore costs ~1 step and yields between 1 and k+1 tokens. Greedy exact verification is artifact-identical by construction \u2014 the emitted sequence is exactly the sequence the reference argmax chain produces. Chat prompts repeat entities and phrases, so prompt-lookup drafting has non-trivial hit rate even with no draft model.",
+      "target_bottleneck": "decode step count \u2014 the 988 MB arena is streamed once per generated token regardless of how many tokens the step could verify; the parent attacked bytes per step, this attacks steps per token",
+      "preconditions": {
+        "sampling": "greedy",
+        "max_new_tokens": "16",
+        "batch_sizes": "[1, 4]",
+        "ignore_eos": "True",
+        "device": "cpu",
+        "engine": "pytorch-eager-plus-c-kernels",
+        "spec_draft_len": "4"
+      },
+      "invariants": [
+        "artifact_exact by construction: every emitted token is argmax of the model's logits at that position with the verified prefix as context; a rejected draft contributes nothing to the output",
+        "the accepted count is a deterministic function of logits and the draft, and the draft is a deterministic function of the prompt, so the run is reproducible",
+        "M is capped so the batch*(1+draft) rows never exceed the register tile; if batch*(1+k) > 8 the draft length is reduced deterministically, and at draft_len 0 the path is exactly today's decode",
+        "KV ring is rolled back to the accepted length before the next step, so no rejected key/value is ever read"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "07fdffe427243259-ff122fa0adc709bf-5",
+          "ratio": 1.0231588926613326,
+          "score": 3.087628410881909,
+          "delivered": [
+            "compiled_kernel",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b829e72a5c11",
+      "title": "Run prefill's BF16 GEMMs on all four cgroup CPUs with a shape-derived static partition, combining the bf16 instruction win with the 4-way split that was proven ",
+      "signature": "kernel:prefill_gemm:tile|memory:panel_arena:reorder|runtime:worker_pool:parallelize",
+      "mechanism": "The 4-worker pool was built against the old fp32 decode-shaped kernel and the bf16 microkernel was built single-threaded; neither has run against the other. Output-row splitting keeps each worker's reduction entirely local, so the per-output combine order is identical to the serial one and the artifact is unchanged while the compute term drops up to 4x.",
+      "target_bottleneck": "prefill compute \u2014 the single largest floor term (3510 ms of 4556 at b4)",
+      "preconditions": {
+        "parallelism": "tp4",
+        "max_prompt_len": "384",
+        "checkpoint_dtype": "bfloat16"
+      },
+      "invariants": [
+        "output-row partition means no cross-worker reduction at all: each output element is produced by exactly one worker with the serial k-order, so results are bitwise identical to single-thread",
+        "the partition is derived from (M,N,K) only, never from timing or work-stealing, so it is reproducible",
+        "prompts too short to amortise the barrier run single-threaded via a token-count threshold"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "7d48f728a5e64a65-b829e72a5c1197b1-6",
+          "ratio": 1.014990258760488,
+          "score": 3.1345300285619784,
+          "delivered": [
+            "compiled_kernel"
+          ],
+          "claimed_not_delivered": [
+            "reduced_precision",
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "c4b5e3dd0ef5",
+      "title": "Raise the prompt-lookup draft length from 4 to an adaptive 1-8 tokens chosen per request from the measured recent acceptance rate, since a longer verified batch",
+      "signature": "kernel:decode_microkernel:tile|runtime:verify_pass:reorder|scheduler:speculative_draft:tune",
+      "mechanism": "A decode step reads 988 MB regardless of M; with batch 4 and k drafts the pass is M=4(k+1). The current k=4 at b1 gives M=5 and leaves the register tile mostly idle. Raising k where acceptance is high converts more tokens per arena sweep; adapting k downward where acceptance is low avoids wasting the FLOPs on rejected rows. Because only steps-per-token changes and verification is exact, the artifact is unchanged.",
+      "target_bottleneck": "decode step count (steps per generated token)",
+      "preconditions": {
+        "sampling": "greedy",
+        "max_new_tokens": "16",
+        "ignore_eos": "True",
+        "batch_sizes": "[1, 4]"
+      },
+      "invariants": [
+        "exact verification: every drafted token is accepted only if it equals the argmax the model would have produced, so token_ids are identical by construction",
+        "the EWMA state is seeded deterministically per request from the prompt, so k is a pure function of the request and the run is reproducible",
+        "k=0 (no draft) is the fallback whenever no n-gram match exists or the KV ring cannot hold k extra positions"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / pytorch-eager-plus-c-kernels / t2",
+          "run": "t2-cpu-05b",
+          "case_id": "7d48f728a5e64a65-c4b5e3dd0ef5ff34-6",
+          "ratio": 1.0297467354411032,
+          "score": 3.1801015193934763,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,707 @@
+{
+  "recipes": [
+    {
+      "recipe_id": "3e53309a91bd",
+      "title": "Attack b4_batch's 64% kernel-inefficiency term by converting the batch-4 decode from four independent GEMV passes over the weights into a single GEMM pass, so o",
+      "signature": "kernel:ggml_compute_forward_mul_mat:vectorize|memory:weight_tiles:cache|scheduler:llama_batch:reorder",
+      "mechanism": "b4_batch streams weights at 1 GB/s -- 5% of the GEMV ceiling and worse than b1's 3 GB/s -- which is the signature of four sequences each driving their own pass over the same 494M-parameter weight set. The scenario guarantees all four requests start together and share one remaining-step count, so their four decode rows are always available simultaneously. Merging them into one ubatch and tiling the matmul so each loaded weight tile is multiplied against all four activation rows before eviction turns four weight reads into one: arithmetic intensity rises 4x and the same 11 GB/s stream produces f",
+      "target_bottleneck": "decode | b4_batch kernel inefficiency 7064 ms (weight re-read 4x)",
+      "preconditions": {
+        "engine": "llama.cpp",
+        "device": "cpu",
+        "threads": "1",
+        "fast_path_batch": "4",
+        "batch_sizes": "[1, 4]",
+        "scenario": "b4_batch"
+      },
+      "invariants": [
+        "numerics unchanged: each output element is still a dot product over the same K elements in the same order with an fp32 accumulator; only the N-loop is restructured, which is loop interchange, not reassociation",
+        "guard: the merged ubatch path fires only when all sequences in the batch have the same remaining-step count and the same n_kv alignment; otherwise each sequence takes the stock per-sequence path",
+        "off_batch8 takes the same merged path with tile_n=8 if rows are aligned, else falls back to the stock loop -- correctness is identical either way",
+        "off_eos: a sequence that finishes early breaks the equal-remaining-steps guard, which drops the batch to the stock path mid-decode rather than producing a short row"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-50g",
+          "case_id": "5beaceb56d4ca536-f1735901d6db42a0-0",
+          "ratio": 1.4121281683018205,
+          "score": 1.4066677561952186,
+          "delivered": [
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "1efe221db90d",
+      "title": "Attack b1_chat's 893 ms kernel-inefficiency term -- untouched by the parent's batching work -- by making the single-sequence decode stream weights contiguously ",
+      "signature": "graph:step_graph:cache|kernel:gemv:prefetch|memory:weight_layout:repack|runtime:decode_step:overlap",
+      "mechanism": "The parent's change was entirely about the batch-4 re-read; it left b1_chat's inefficiency term alone, and b1_chat is still only 73% of its floor with 893 ms of kernel inefficiency and 209 ms of host stall. At batch 1 there is no arithmetic to amortise -- the step is purely a stream of 494M fp16 parameters -- so the only lever is making that stream hit the measured 11.3 GB/s GEMV ceiling instead of 4 GB/s. The 2.8x shortfall is the signature of a non-sequential access pattern (the target measures stride-16 at 1.4 GB/s, 8x worse than GEMV) plus an unprimed prefetcher at each weight-tile boundar",
+      "target_bottleneck": "decode | b1_chat kernel inefficiency 893 ms (weight streaming at 4 GB/s of 11 GB/s) plus 209 ms host stall",
+      "preconditions": {
+        "batch_sizes": "[1, 4]",
+        "fast_path_batch": "1",
+        "device": "cpu",
+        "threads": "1",
+        "dtype": "float16",
+        "model": "Qwen2.5-0.5B",
+        "max_new_tokens": "16"
+      },
+      "invariants": [
+        "numerics unchanged: prefetch is a pure hint with no effect on computed values, and the repack is a permutation applied once at load",
+        "the GEMV accumulation order is preserved exactly -- panels are chosen so the k-loop visits the same indices in the same sequence; no split-K or tree reduction is introduced, so there is not even the 1e-6 reassociation perturbation the contract would allow",
+        "fp32 accumulator retained; no bf16/int8 despite the ISA offering them",
+        "guard: the prefetch-tuned GEMV path checks n_tokens==1 AND the repacked layout flag is set; any other shape falls through to the stock ggml_vec_dot_f16 on the original layout",
+        "graph caching is invalidated whenever sequence count, KV length discontinuity, or sampling mode changes, so off_eos (which may stop sequences early) rebuilds rather than reusing a stale node list",
+        "deterministic single-thread execution; prefetch distance does not affect results, only timing"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-50g",
+          "case_id": "f0600aad18aa5b0b-1efe221db90d1741-1",
+          "ratio": 1.1770710243928477,
+          "score": 1.6557478567650945,
+          "delivered": [
+            "simd"
+          ],
+          "claimed_not_delivered": [
+            "reduced_precision"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "54505b171fd1",
+      "title": "Branch from the gen-27 fp32-arena ancestor \u2014 before the eighteen generations of arena layout, off_batch8 panel shapes and step grouping \u2014 and take the route nev",
+      "signature": "kernel:panel_sweep:vectorize|memory:arena:repack|runtime:arena_validator:validate",
+      "mechanism": "gen-27 converted fp16 weights to an fp32 arena to delete the per-element widening instruction, and that won. But it doubled the bytes the memory-bound sweep must move: 494M params now cost 1.98 GB per full pass instead of 988 MB, against an 11.3 GB/s ceiling. Every generation since has tried to make that larger stream faster. The route not taken from gen-27 is to keep the widening win and undo the byte cost: bf16 has the same 8-bit exponent as fp32 and 7 mantissa bits, and a bf16 load widens to fp32 by a zero-extend shift with no conversion instruction -- the same reason gen-27 won. The contra",
+      "target_bottleneck": "decode | total weight bytes moved per step: the floor itself is built from reading 988 MB of fp32 arena per token, and every generation since gen-27 has attacked the rate of that read or its sweep count, never its width",
+      "preconditions": {
+        "device": "cpu",
+        "isa": "bf16,svebf16",
+        "model_dtype": "float16",
+        "threads": "1",
+        "sampling": "greedy",
+        "storage_format": "bf16_lossless_subset"
+      },
+      "invariants": [
+        "numerics unchanged and in fact bit-identical: a tensor is stored bf16 only if every one of its elements round-trips bf16->fp32 to the exact same bits as the fp32 arena holds; any tensor with a single non-round-tripping element keeps its fp32 arena block",
+        "this is NOT reduced precision: no value is rounded, truncated or approximated -- the validator proves the fp32 value is exactly representable before the narrow store is used, and accumulation is fp32 throughout with the K order unchanged",
+        "the load-time validator is deterministic and its verdict is recorded, so the same weights produce the same storage layout and the same kernel path every run",
+        "if the bf16 path is disabled by validation, the engine runs the gen-27 fp32 arena unchanged -- no off-spec scenario can see a different result either way"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-50g",
+          "case_id": "1dc18628869f4901-54505b171fd1f62c-46",
+          "ratio": 1.0105331992207627,
+          "score": 1.7276323736867896,
+          "delivered": [],
+          "claimed_not_delivered": [
+            "reduced_precision"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "436850a9ddd7",
+      "title": "Leave the weight-GEMM term alone and take the attention/KV term that nobody in this lineage has moved: hoist the scalar F16->F32 transposed K/V pack out of the ",
+      "signature": "graph:fa_tile_shape:reorder|kernel:flash_attention_ext_dispatch:reorder|kernel:tiled_flash_attention_ext:cache|memory:kv_cache_read_pattern:vectorize",
+      "mechanism": "The attention term is not arithmetic-bound today: at L=1000 it moves ~86 MFLOP/token in about 7 ms, and the work the tiled kernel repeats per Q tile - a scalar f16->f32 widening of every K element written to a transposed buffer at stride KV_TILE_SZ*4 = 256 bytes, the same for V, plus memsets and a full 4096-element scale pass - is data movement, not math. Packing K and V once per (kv head, KV tile) instead of once per Q tile removes a factor of ceil(neq1/64) from that traffic (about 3.5x at b1_chat prefill, 16x at off_long), and writing the pack vectorized stops paying the stride-16/256-byte-s",
+      "target_bottleneck": "decode: FLASH_ATTN_EXT work - the gap between 19.9 ms/token at plen=224 and 26.2-27.6 ms/token at L~1000 is +6.3 to +7.7 ms/token on ~86 MFLOP/token, i.e. ~12 GFLOP/s against 36 for the weight GEMM and 98.3 for the fp32 ceiling; it is the worst-efficiency term in the engine and the bulk of the off_long leg",
+      "preconditions": {
+        "threads": "1 (declared fact; instrumented nth=1 for every op)",
+        "engine": "llama.cpp",
+        "device": "cpu",
+        "sampling": "greedy",
+        "batch_sizes": "[1, 4] declared, off-spec 2 and 8",
+        "max_model_len": "2048 (off_long prompts 900-1200 fit in one ubatch: N_BATCH=2048)",
+        "flash_attention": "enabled at runtime (the loader logs 'Flash Attention enabled'); 168 FLASH_ATTN_EXT nodes appear in the traced graphs and no KQ_mask tensors are materialized",
+        "which_FA_subpath_runs": "ops.cpp:9624 gates use_tiled on neq1 >= Q_TILE_SZ, so prefill (neq1=224 at b1_chat, 128 at b4_batch) takes the tiled kernel while decode (neq1=1) takes ggml_compute_forward_flash_attn_ext_f16_one_chunk; ops.cpp:9567 gates use_split_kv_path on neq1==1 && nek1 >= 512, so it fires only for long-context decode",
+        "tile_config": "GGML_FA_TILE_Q = GGML_FA_TILE_KV = 64 (common.h:9-10), DV=64 so use_tiled's 'DV % f32_epr == 0' holds under SVE",
+        "pack_redundancy": "inside the tiled kernel the K_f32 transposed pack (ops.cpp:9330-9340) and the V32 pack sit under 'for (ic = 0; ic < nek1; ic += KV_TILE_SZ)' which is itself under the Q-tile loop, so the same head's KV is re-widened and re-transposed once per 64-row Q tile (~3.5 tiles at L=224, ~16 at L=1000)",
+        "model_dims": "14 q heads / 2 kv heads (GQA 7:1), head_dim 64, KV stored F16, q F32, dst F32"
+      },
+      "invariants": [
+        "n",
+        "u",
+        "m",
+        "e",
+        "r",
+        "i"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "5016f66130ce538c-d3a5ed112ae8f833-0",
+          "ratio": 1.0425212872125118,
+          "score": 1.0399046799113671,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "624fc46872a0",
+      "title": "Give simd_gemm a real SVE fp32 backend so the tiled flash-attention path's QK^T and P*V tile matmuls stop executing the scalar i/j/kk fallback.",
+      "signature": "kernel:flash_attn_ext_tiled:reuse|kernel:simd_gemm:vectorize",
+      "mechanism": "On this AArch64/SVE build simd-gemm.h has an x86 branch (guarded !__ARM_FEATURE_SVE), a RISC-V branch, and a #else scalar loop; the SVE CPU lands in the scalar loop. The two tile matmuls in the hoisted FA kernel are 128x64x64 and 128x64x64 fp32 GEMMs run one scalar FMA at a time. Adding an SVE microkernel (vector length from svcntw(), scalable vmla, fp32 accumulate, 64-long K) executes the same sums with native lanes, cutting prefill-attention device time that dominates b1_chat and off_long. Only the reduction order inside a tile matmul changes (fp32 reassociation ~1e-6).",
+      "target_bottleneck": "decode kernel-inefficiency term: tiled FA inner GEMMs run scalar on this SVE build (top guard in simd-gemm.h excludes __ARM_FEATURE_SVE), which is most of b1_chat's 30% and off_long's residual",
+      "preconditions": {
+        "device": "Neoverse-V2 AArch64 with sve/svebf16",
+        "engine": "llama.cpp ggml-cpu",
+        "threads": "1",
+        "fa_path": "tiled (neq1>=64)",
+        "kv_type": "f16"
+      },
+      "invariants": [
+        "fp32 accumulation unchanged, no reduced precision, only intra-tile summation order moves (SVE vmla over the same 64-long K)",
+        "guard kept: x86 and __riscv_v_intrinsic branches untouched; SVE branch only under defined(__ARM_FEATURE_SVE)",
+        "tile shapes and the FA_MIN_ROWS=64 dispatch threshold unchanged, so which request sees the tiled path is unchanged",
+        "falls back to the existing scalar simd_gemm when GGML_SIMD is off"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "6cb5961e2d5c0b58-624fc46872a03a3a-1",
+          "ratio": 1.0704824099268884,
+          "score": 1.1131996678457698,
+          "delivered": [
+            "compiled_kernel",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "a410df54e146",
+      "title": "Move the one roofline term this lineage has never touched: the per-output ggml_vec_dot_f16 loop that ggml_compute_forward_mul_mat_one_chunk runs for every weigh",
+      "signature": "kernel:decode:vectorize|memory:decode:cache|runtime:decode:reorder",
+      "mechanism": "Nothing in this lineage has changed what a weight matmul does: every one of the 25 distinct f16 mul_mat signatures the live graph emits (dumped with a probe build: vec_dot_type=F16, src1=F32, num_rows_per_vec_dot=1, src0 contiguous, ne12==ne13==1, nb1==ne0*4, ne00%8==0, nth=1) is retired one output at a time by ggml_vec_dot_f16, which is a dot product with 16 vector loads per 64 products and no operand reuse across the token panel. Blocking the same arithmetic over a 16-token panel makes each loaded weight vector serve several tokens and each loaded activation vector serve several weight rows.",
+      "target_bottleneck": "decode (0.96 critical share): the f16 weight-GEMM term (blck_0=16/blck_1=16 loop calling ggml_vec_dot_f16 once per output, ggml-cpu.c:1214-1252). Measured on this machine at the engine's own shapes it runs 42-44 GF/s against the 98.3 GF/s fp32 dense-GEMM ceiling quoted in the compilation target; the tiled flash-attention term that all six prior candidates worked on is left alone.",
+      "preconditions": {
+        "device": "Neoverse-V2 aarch64, SVE VL=128, SVE2 (svmlalb_f32/svmlalt_f32 available; __ARM_FEATURE_SVE2=1 under the build's exact -mcpu flags)",
+        "threads": "1",
+        "model": "Qwen2.5-0.5B f16 GGUF, dtype census F16 x169 / F32 x121",
+        "batch_sizes": "[1, 4]",
+        "max_new_tokens": "16",
+        "fast_path_panel_width": "ne11 >= 16, i.e. a complete blck_1 column block (the dumped prefill panels are 224, 384, 488, 512)",
+        "node_shape": "src0 contiguous, ne00 == ne10, ne00 % svcnth() == 0 (896, 4864, 128, 151936 all pass), ne02==ne03==ne12==ne13==1, nb1 == ne0*sizeof(float)",
+        "src1_type": "src1 f32 with vec_dot_type f16, i.e. today's f32->f16 rounding into params->wdata stays exactly where it is"
+      },
+      "invariants": [
+        "numerics unchanged: each output keeps ggml_vec_dot_f16's combine order exactly - the 8 accumulator vectors (4 lo/hi pairs, pair = (chunk_index mod 4)+1), the pairwise svadd tree at vec.cpp:313-318 and the ggml_sve_sum_f32x2 tail - so logits stay bit-for-bit against refdata and the greedy token stream cannot move; sharing operands across outputs does not touch any single output's addition sequence, splitting K or merging lane groups does",
+        "the runtime guard above is checked per node and every node that fails it runs today's ggml_compute_forward_mul_mat_one_chunk body unchanged; ne11 < 16 (all decode steps) therefore keeps the current path in this candidate",
+        "the f32->f16 rounding of src1 into params->wdata, its values and its position in the schedule are unchanged; no reduced precision, no fp16/bf16 accumulation, no quantisation, no TF32",
+        "single thread and no atomics: the panel and block order are fixed, so results reproduce run to run; dtype histogram and artifact identical",
+        "blck_0=16/blck_1=16 and the chunk logic stay as they are; the ukernel only replaces the body of a full column block"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "89e0fc0b7dede0be-a410df54e146369a-3",
+          "ratio": 1.1841242993316792,
+          "score": 1.3181667767041303,
+          "delivered": [
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2ffbdbf7b6f3",
+      "title": "Simplify the CPU mul_mat forward down to the arms this artifact can actually reach: delete the prism.hadamard/fwht early-out, delete the tiled mul_mat probe who",
+      "signature": "kernel:general_mul_mat_path_output_staging:reorder|memory:staging_traffic_and_per_thread_workspace:cache|runtime:mul_mat_dispatch_arms_this_artifact_cannot_enter:reorder|runtime:what_the_panel_arm_still_has_to_test:dispatch",
+      "mechanism": "The staging exists for exactly one situation: a vec_dot that retires 16 rows at destination stride 16 (the mmla/i8mm row groups) has to transpose them before they can land in a row-major dst. With nrows == 1 - which is what an all-F16 graph always gives - the stride ternaries collapse to 0 and the memcpy copies 16 floats that were just put on the stack for nothing, and the same collapse makes the tiled and hadamard entry tests pure overhead because their own predicates cannot become true on this artifact. Measured in the pinned standalone SVE differential (general path with staging versus writ",
+      "target_bottleneck": "decode | with the panel's column floor at 8, every batch-1 and batch-2/4 decode matmul is retired by the general path, one ggml_vec_dot_f16 per output element, and that path parks each block of 16 results in a 128-byte stack array and memcpy's them into dst before the next block; on the 272 MB tied projection at one column it runs at 19.92 GF/s = 19.9 GB/s against a measured 22.8 GB/s single-stream read ceiling for that layout, so what is left is copy and issue overhead, not bandwidth",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1",
+        "engine": "llama.cpp",
+        "tensor_parallel_size": "1",
+        "sampling": "greedy",
+        "dtype": "float16",
+        "max_model_len": "2048",
+        "batch_sizes": [
+          1,
+          4
+        ],
+        "gguf_tensor_dtypes": "measured with the engine's own census over the graded file: 290 tensors, 493961216 elements F16 and 71552 F32 (the RMSNorm vectors only), so every MUL_MAT src0 is F16",
+        "vec_dot_f16_traits": "type_traits_cpu[GGML_TYPE_F16] = {vec_dot ggml_vec_dot_f16, vec_dot_type GGML_TYPE_F16, nrows 1} at cpp/ggml/src/ggml-cpu/ggml-cpu.c:222-226, hence num_rows_per_vec_dot == 1 on every node of this graph",
+        "hadamard_hint": "never set: the hint is written only by llama_mul_mat_hadamard (cpp/src/llama-impl.h:58-75), reached from prism.hadamard.* GGUF metadata (cpp/src/llama-model.cpp:2194-2246), and a strings pass over qwen2.5-0.5b-f16.gguf finds no prism or hadamard key",
+        "tiled_arch": "compiled out: ggml_tiled_supported() is the #if !defined(__AVX512VNNI__) && !defined(__AVX2__) && !defined(__AVX__) stub that returns false (cpp/ggml/src/ggml-cpu/tiled/tiled.cpp:597-603) on this armv8.5-a+sve2 build, so ggml_compute_forward_mul_mat_tiled (tiled.cpp:1209-1224) always returns false and ggml_tiled_wdata_size (tiled.cpp:654-657) returns 0 - no tiled workspace is even allocated"
+      },
+      "invariants": [
+        "bit-exact by identity, not by tolerance: the same ggml_vec_dot_f16 computes the same float and the same store lands it, only one indirection sooner - measured 0 differing words over 2430976 / 1089536 / 200704 / 2490368 / 151936 / 19456 / 896 element outputs and 0 over 1215488, 607744 and 303872 on the projection at 8, 4 and 2 columns",
+        "the guard that was kept: every clause of the f16 panel predicate (f16/f16, num_rows_per_vec_dot==1, !use_ref, contiguous-or-already-packed src1, no head broadcast, byte-exact strides, the GGML_PANEL_F16_MIN_NC floor) still runs per chunk and still keeps quantised or widened vec_dot_type, mmla row groups, kv-head broadcast, permuted src1 and the reference-path flag off the tile; the deleted staging is replaced by GGML_ASSERT(num_rows_per_vec_dot == 1) rather than by nothing, so a model that needs the transpose fails at graph time instead of writing a transposed block",
+        "the removed arms are removed because their entry conditions are false for reasons this artifact fixes (an arch macro chosen at compile time; GGUF metadata the graded model does not have), not because the predicates were relaxed - the backend's supports_op answer for a hinted node (ggml-cpu.cpp:454-458) is left in place so a future prism.hadamard model still stops loudly at graph build",
+        "no reduced precision and no new summation order anywhere: fp32 accumulation of exact f16xf16 products, vec.cpp's group map and epilogue in both the dot and the tile, dtypes and the artifact unchanged",
+        "single-threaded determinism: nothing added depends on addresses, thread index, thread count or ubatch boundaries"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "36c38c0da99ebe4f-12725f752c9fb74a-4",
+          "ratio": 1.020382520043162,
+          "score": 1.3450343374505325,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b64487141699",
+      "title": "Push one register step further on the term the parent just moved: replace the panel's 2 weight rows x 2 tokens tile with a 2 x 4 tile issued as two k-passes - g",
+      "signature": "kernel:mul_mat_f16_panel:vectorize|memory:activation_and_weight_block_reads:cache|runtime:mul_mat_dispatch:reorder",
+      "mechanism": "The shipped tile holds 4 cells x 8 accumulators = the entire 32-register SVE file, which is exactly why 2x2 was the widest single-pass exact tile. The 4-group map does not have to live in registers at once, though: it is combined pairwise after the k loop, so a 2 x 4 tile can run the same sums in two passes over k, spilling the first group pair's folded result to a per-tile stack buffer and adding the second pair to it at the epilogue. Per k sub-block the instruction stream then carries 4 activation loads shared by 2 weight rows, i.e. 16 widening FMAs per 6 vector loads instead of 8 per 4 - th",
+      "target_bottleneck": "decode+prefill | kernel inefficiency of the f16 weight matmul: the panel retires 2 FMAs per vector load pair and the dot's per-output setup is amortised over only 2 columns",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "llama.cpp",
+        "threads": "1",
+        "dtype": "float16",
+        "isa": "sve2, 128-bit VL (svcnth() == 8, svcntw() == 4)",
+        "batch_sizes": "[1, 4]",
+        "fast_path_batch": "column ranges with nc >= 4 admitted to the panel (prefill blocks of 16, b4_batch decode nc 4, off_batch8 decode nc 8); nc == 2 and nc == 1 keep the current 2x2 tile and the per-output dot respectively"
+      },
+      "invariants": [
+        "numerics unchanged and exact-tree: the group map per output cell stays vec.cpp's 4 groups x {even,odd} lanes with the ragged tail funnelled into group 0 and combined (g0+g1)+(g2+g3) per half; two passes plus a stack buffer move where the partials rest between k and the epilogue, they do not reassociate. This plan explicitly does NOT reduce the accumulator group count - a 2-group tile measured 6.98e-04 worst logit deviation with flipped greedy tokens on b4_batch and scores 0 at this gate",
+        "no reduced precision anywhere: f16 x f16 -> f32 products (each exact), fp32 accumulation, fp32 epilogue, same as ggml_vec_dot_f16",
+        "the panel guard (f16 weights, vec_dot_type F16, num_rows_per_vec_dot == 1, non-broadcast dims, stride tests, !use_ref, MIN_NC) is unchanged; anything failing it still runs the general per-output dot path",
+        "reproducible: deterministic single-thread schedule, no atomics"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "b836aeb9805e1182-308ae1f5d2140bbb-5",
+          "ratio": 1.0441079764488943,
+          "score": 1.3874273368105359,
+          "delivered": [
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "085c82f2040c",
+      "title": "Push one step further on the term the parent's 2x4 quad opened: let the tile retire the leftover 1 or 3 columns and the odd leftover row of a column block with ",
+      "signature": "kernel:ggml_cpu_f16_mul_mat_panel:reorder|kernel:ggml_cpu_f16_mul_mat_panel:vectorize|runtime:ggml_cpu_mul_mat_forward:remove",
+      "mechanism": "A column block of 16 that ends in a stray single column currently retires that column with a separate sweep of the same weight rows through ggml_vec_dot_f16: one output per call, 1.0 vector loads per FMA instead of the tile's 0.375, an indirect table call per output row, and a fresh pass over the 716 MB weight set per 16-row block. Measured on the parent lib with prefill-only runs (generate(prompts, 0), median of 3, this machine loaded so read only the deltas): crossing a 16-boundary into a 1-column remainder costs +49.1 ms at L=16->17, +42.6 at 32->33, +31.0 at 48->49, +26.3 at 64->65, +60.9 ",
+      "target_bottleneck": "MUL_MAT prefill: the extra streaming pass over the weight matrix that a stray column pays through the vec_dot fallbacks in ggml_compute_forward_mul_mat_one_chunk",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B, dtype float16, hidden 896, ffn 4864, vocab 151936, tied embeddings",
+        "device": "cpu",
+        "threads": "1",
+        "engine": "llama.cpp",
+        "sampling": "greedy",
+        "ignore_eos": "true on the declared legs, false on off_eos",
+        "batch_sizes": "[1, 4] declared; off-spec 2 and 8 also admitted",
+        "isa": "Neoverse-V2, SVE/SVE2, svcntw()==4, svcnth()==8",
+        "panel_entry": "the F16x F16 panel branch at ggml-cpu.c:1231-1239 is the one these column ranges take today"
+      },
+      "invariants": [
+        "no float is perturbed: for every real cell the per-group chains still walk sub-blocks in increasing k, the ragged k tail still folds into group 0 in pass 1 only, and the epilogue stays ((g0+g1)+(g2+g3)) per half then svaddv(lo)+svaddv(hi) -- the combine order is fixed by that tree and by nothing else",
+        "padded cells' stores are masked, so not one byte outside dst columns [0,nc) is written and no padded product can reach a real accumulator",
+        "the panel eligibility guard (type == F16 && vec_dot_type == F16 && num_rows_per_vec_dot == 1 && !use_ref && strides, ggml-cpu.c:1231-1239) is kept verbatim; quantised, widened, broadcast, permuted and use_ref shapes still take the general dot path at 1280-1320",
+        "GGML_PANEL_F16_MIN_NC is lowered only as far as the predicate makes a 1-column quad legal, and the general path remains the fallback whenever the guard fails"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "c39912e6f6a02e9d-6049175a3408162c-6",
+          "ratio": 1.0457693326441906,
+          "score": 1.4509289601086608,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "3e5c65dd9ec1",
+      "title": "Broaden to the term the lineage never moved: the decode-side flash-attn general one_chunk path, whose per-KV-element mask test, per-KV tree reduction and per-ro",
+      "signature": "graph:llama_graph_build_attn_mha:keep_the_per_stream_k_v_views_and_the_tiled_versus_general_path_boundary_exactly_as_declared_fa_min_rows_64_is_not_touched|kernel:ops_cpp_flash_attn_ext_f16_one_chunk:convert_the_q_row_to_f16_once_per_head_ubatch_instead_of_once_per_kv_row_inside_the_ir_loop|kernel:ops_cpp_flash_attn_ext_f16_one_chunk:hoist_the_scalar_per_kv_mask_test_out_of_the_inner_loop_into_one_forward_scan_per_row_that_yields_the_visible_kv_span_the_same_tq_start_construction_the_tiled_path_already_uses|kernel:ops_cpp_flash_attn_ext_f16_one_chunk:walk_kv_four_positions_per_loop_iteration_with_a_private_accumulator_chain_and_its_own_reduction_per_position_so_each_position_sums_in_the_identical_sequence_as_the_present_single_ggml_vec_dot_f16_call",
+      "mechanism": "Per KV element the general path pays a scalar -inf test, a call into kq_vec_dot that carries its own full tree reduction, and a ggml_vec_mad_f16 into the f16 VKQ16 accumulator. At DK=64 with E=8 that reduction is a dozen-odd instructions on top of about 16 widening FMAs, so the walk runs several times its arithmetic cost and it scales with kv length while the weight sweep does not - visible directly as the 63.4 to 70.1 ms step between the short-kv b1 leg and off_long. Four independent position chains per iteration let the load stream and the FMAs overlap instead of serialising, and the hoisted",
+      "target_bottleneck": "decode attention KV walk latency: the step wall grows 63.43 ms (b1, kv~224) to 70.13 ms (off_long, kv~1000) with the projection sweep flat, so the kv-dependent part is ~7 ms per 880 KV tokens per step and is pure per-element overhead",
+      "preconditions": {
+        "device": "cpu",
+        "n_threads": 1,
+        "weight_dtype": "f16",
+        "head_dim": 64,
+        "n_heads": 14,
+        "n_kv_heads": 2,
+        "n_layers": 24,
+        "kv_unified": false,
+        "raw_tolerance_rel": 0.0001
+      },
+      "invariants": [
+        "FA_MIN_ROWS and the tiled/general path selection are NOT changed - path selection must keep matching the reference build",
+        "per-position QK tree and the VKQ16 f16 accumulation order unchanged",
+        "fully-masked rows keep the same code path and the same result",
+        "KV data layout and the mask tensor layout are untouched; only walk order and hoisting change"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "1bbbbe57e2c5623b-d25b05c1aeb5cb0f-8",
+          "ratio": 1.0103925265796854,
+          "score": 1.4721463231728829,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b28a33811224",
+      "title": "Deepen the prefill panel term the parent kept moving: ship the 1-group walk shape of the 2x4 tile (the lineage's own gp.c probe names 2-pass 2x4 (shipped), 1-gr",
+      "signature": "kernel:f16_panel_2x4_inner_walk:restructure|kernel:panel_row_block:tune|runtime:panel_entry:keep",
+      "mechanism": "The two-pass form is not limited by FMA issue: 64 widening FMAs per inner body should retire in about 32 cycles at 2 FMLA-per-cycle, and it takes about 38 because the body carries ~89 non-FMA instructions and the epilogue ~100 more, all of them bookkeeping for accumulator state that cannot fit the 32-register file. Cutting the live set to one group makes the body shorter (fewer address updates, no pass-2 reload of the folded pair) and buys the rate back; the only reason the lineage rejected that shape is that its probe folded the groups serially, which is a different summation tree. Storing ea",
+      "target_bottleneck": "generate -- the non-FMA issue term inside the f16 panel, which is the prefill term, which is 73.3% of b1_chat, 89.1% of b4_batch, 82.7% of off_batch8 and 93.5% of off_long wall (split.py medians on this parent), and whose engine-implied rate 62.8 GF/s equals the standalone tile's 63.6 GF/s, so prefill time is tile rate rather than a blend.",
+      "preconditions": {
+        "engine": "llama.cpp/ggml CPU, single process, ggml_simd_arch_lands_ahead_of_the_engine gate assumed",
+        "device": "Neoverse-V2 SVE2, VL=128 (svcntw()==4, svcnth()==8), 4 CPUs in cgroup",
+        "threads": "1 (SPEC_THREADS pinned; no hypothesis here changes it)",
+        "tensor_parallel_size": "1",
+        "model": "f16 weights, f32 activations narrowed into the panel's f16-packed src1 operand in params->wdata; every product is f16 x f16 -> f32 and therefore exact",
+        "fast_path_batch": "prefill-shaped column ranges (nc >= 4 whole quads) inside the existing panel predicate; nc <= 3 spans and every quantised/widened/broadcast shape keep their current arms"
+      },
+      "invariants": [
+        "the combine order is fixed by ggml_vec_dot_f16 in vec.cpp:4. groups are combined ((g0+g1)+(g2+g3)) per half, inside a group sub-blocks arrive in increasing k, the ragged tail joins group 0, and the final reduce is svaddv(lo)+svaddv(hi); this arm changes only where a group partial lives between walks, never how it is added",
+        "every element written stays bit-identical to the shipped tile's element -- the gate for this hypothesis is mismatch==0 against the current panel over the graded shapes in a standalone probe before any engine run, not a tolerance",
+        "the panel predicate in ggml_compute_forward_mul_mat_one_chunk (f16/f16, num_rows_per_vec_dot==1, !use_ref, ne02==ne03==ne12==ne13==1, nb00==2, nb01==ne00*2, row_size==ne10*2, nb0==4, nb1==ne0*4) is kept verbatim and the general per-output vec_dot fallback below it is untouched for quantised, widened, broadcast and permuted shapes",
+        "SPEC_PANEL_RB=16 reproduces the shipped schedule exactly so the A/B is same-process and same-binary",
+        "nc<=3 spans and the decode legs route to the same arms as today, so nothing in this change can touch the steps that dec.c measured at 16.1-17.4 GB/s against 16.61 GB/s for a memcpy of the same bytes"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "1900e8d96d36469b-9282c31a9d102a55-13",
+          "ratio": 1.0705373490779058,
+          "score": 1.6127525903846807,
+          "delivered": [
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "47f4efefdcfe",
+      "title": "Broaden to the term the parent never touched and every host-side candidate so far mispriced: the fixed per-process cost that lands in the FIRST graded request -",
+      "signature": "memory:llama_cpp_mmap_population:cache|runtime:engine_construction_time_warm_pass:reorder",
+      "mechanism": "each graded request starts from an empty page table over the weight mapping, over the freshly allocated KV arena and over the compute buffer, and from an unbuilt graph for its shape; that cost is per process, not per step, which is why every per-call-machinery candidate (batch buffers, metadata-only clear, fused step) measured it as invisible -- they all sit inside the loop the probe showed to be 99.9% graph_compute. Populating the mapping and running one dummy forward during construction converts minor faults, buffer growth and graph build into work the untimed phase pays, so the scored span ",
+      "target_bottleneck": "generate -- the wall-minus-device residual on b4_batch (wall 5.226 s vs profiled device 3.917 s = 1309 ms, 25.1% of the leg, the prompt's own 1.155x geomean claim) plus the bimodal b1_chat samples (2.706/2.807/2.882/2.959/3.037/3.839/3.897 s, spread 0.40), neither of which is inside graph_compute per the lineage's SPEC_PROF (graph_compute = 99.9% of the run, launches=0, steady_busy_frac=1.0).",
+      "preconditions": {
+        "device": "Neoverse-V2 CPU, 4 CPUs in cgroup, 1 compute thread",
+        "engine": "llama.cpp/ggml CPU loading /tmp/speccomp_models/Qwen2.5-0.5B/qwen2.5-0.5b-f16.gguf (494M f16 params, ~988 MB) through llama_mmap",
+        "model": "tied embeddings; every weight tensor is read from the read-only mapping during the first sweep of the first prefill",
+        "threads": "1",
+        "tensor_parallel_size": "1",
+        "warm_init_gate": "only when the loader actually mapped the file (use_mmap) and the mapping is below a reserved size ceiling; every other load path keeps today's behaviour bit-for-bit"
+      },
+      "invariants": [
+        "no float on any graded path is produced, consumed or ordered differently: the change moves when pages are faulted and when a graph is built, which the contract lists as allowed (pure data movement, allocation and host-side work)",
+        "the warm pass ends in exactly the state a request leaves behind today (metadata-cleared memory object, empty balloc, no logits), and it runs before the persistent batch is handed to any loop, so the packed loop's row-to-sequence assumption is untouched",
+        "the population is guarded on use_mmap, on the syscall's availability and on a size ceiling; with SPEC_WARM_INIT=0 the engine behaves as this parent does, byte for byte, in the same process",
+        "the off-spec guards that already exist (the packed loop's sum(lens) <= n_cap test, the fused step's per-step decline that is never sticky, the panel predicate) are kept verbatim -- nothing here removes a guard to reach a number"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "405c1ce5a13ec2b8-19b1aa6fdcdb2190-14",
+          "ratio": 1.0266058598464058,
+          "score": 1.6556612597713836,
+          "delivered": [
+            "compiled_kernel",
+            "prefetch"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ab13620f890d",
+      "title": "[sentinel 0] reserve the compute graph once and reuse it across decode calls (decode_graph)",
+      "signature": "graph:decode_graph:reserve_the_compute_graph_once_and_reuse_it_across_decode_calls_0",
+      "mechanism": "llama_decode runs the graph-reservation and buffer-splitting machinery on every call even when the batch shape did not change; under a fixed batch and context the reservations can be made once at construction (untimed) and the steady-state call can skip re-reserving and re-splitting",
+      "target_bottleneck": "decode_graph",
+      "preconditions": {
+        "batch_sizes": "[1, 4]",
+        "device": "cpu"
+      },
+      "invariants": [
+        "the same ops run with the same shapes and produce the same logits",
+        "the general path still runs for any shape outside the declared facts"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "405c1ce5a13ec2b8-2c3dc3bdeb63aed4-14",
+          "ratio": 1.0268211118334212,
+          "score": 1.656008407971028,
+          "delivered": [
+            "prefetch",
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "e02e72c6f605",
+      "title": "Deepen the term the parent actually moved -- buying timed-path work with untimed construction work ([TAG_WARM_INIT]: llama_model_populate_weights at engine/llm.",
+      "signature": "memory:tag_warm_init_populate_call:keep|memory:weight_page_placement_new_construction_time_pass:add|runtime:engine_load_path:modify",
+      "mechanism": "Every timed millisecond in this engine is inside llama_decode, and the decode step is a 988 MB weight stream: 61.79 ms at b1 and 77.45 ms at b4 is 15.9-16 GB/s, which is not the panel's compute rate (prefill runs the same panel at 62.8 GF/s) and not the machine's -- it is what this mapping's pages deliver from wherever they happen to be. The census says they are on node 0 and the thread that reads them is on node 1, distance 40, while the thread's own anonymous memory sits at distance 10. The parent's play is to move work from the timed clock to the untimed one (it already does this for faults",
+      "target_bottleneck": "memory -- not the number of weight bytes streamed (the decode step reads all 988 MB every step and the panel is register-closed) but the node they are streamed from. Page-cache placement is an accident of which process read the file first, and the graded engine re-reads those pages from the far node on every timed step.",
+      "preconditions": {
+        "device": "single-Architecture aarch64 Neoverse-V2, SVE2 VL=128, 4.221 GHz, 64 KiB base pages, 34 memory nodes of which 0 and 1 have CPUs (0-71, 72-143)",
+        "model_location": "/tmp/speccomp_models/Qwen2.5-0.5B/qwen2.5-0.5b-f16.gguf -- 994.16 MB on /dev/nvme0n1 ext4 (local disk, NOT the NFS-mounted /mnt/workspace), so its page cache is host RAM and its node is a placement choice, not a device property",
+        "measured_placement": "numa_maps census of that file's VMA in this container right now: N0=15055, N1=114 of 15169 64-KiB pages -- 99.2% on node 0; the same thread's anonymous pages (KV arena, compute buffer) are all on node 1",
+        "distances": "/sys/devices/system/node/node0/distance = '10 40 80 ... 120' (node0<->node1 = 40; node1<->nodes 2..17 = 120), i.e. the weights are read over the second-closest path available and the memory-only nodes are far worse",
+        "migration_is_refused": "move_pages(2) is not usable here: rc=-1/EINVAL for MPOL_MF_MOVE, MOVE|MOVE_ALL, MOVE_ALL alone and the status-only form (nodes=NULL), on page-cache pages *and* on anonymous pages alike; /proc/self/status CapEff=00000000a82425fb has no CAP_SYS_NICE (bit 23). Placement cannot be bought by migration, only by allocation",
+        "headroom": "MemAvailable 824 GB; the arena would be ~1 GB private RSS",
+        "parent_state": "the tree still maps the GGUF (no load_mode override, no arena; SPEC_* knobs present are THREADS, BATCH_BUFFERS, LOOP_V1, WARM_INIT, WARM_INIT_LOG, DROP_LAST_DECODE, KV_META_CLEAR_DISABLE, FUSED_STEP, PANEL_1G, MODEL_CACHE, BUILD_KEY)"
+      },
+      "invariants": [
+        "No float moves: the arena holds a byte-for-byte copy of the same tensor ranges and nothing writes to it after construction, so the acceptance test is mismatch==0 against the parent's logits on every declared and off-spec shape, not a tolerance.",
+        "Runtime guards kept: the SPEC_NUMA_PLACE switch restores the parent's path; a failed census, a failed mmap, an old libllama.so without the new symbol, or insufficient MemAvailable all fall back to mapped weights, never to a partial swap (a tensor points either at the mapping or at the arena, decided per-tensor but committed only if every tensor succeeded).",
+        "The mapping is never unmapped, madvised or fadvise-dropped: its page-cache pages are shared with the reference process and with sibling candidates, so releasing them would change someone else's measurement.",
+        "SPEC_THREADS=1 stays at 1 and no affinity is changed: this buys locality by allocating where the thread already runs, not by moving the thread.",
+        "The pass runs once, inside the constructor, and writes no state the decode loop reads -- in particular it does not touch the KV arena, the mask or the batch buffers."
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "0d3ca6724cc6fa5c-8a204c565f21db57-27",
+          "ratio": 1.0462742826227434,
+          "score": 1.7322757968335718,
+          "delivered": [
+            "prefetch"
+          ],
+          "claimed_not_delivered": [
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "1c21c54e88dc",
+      "title": "Deepen the one term the parent moved -- the *backing* of the 942 MiB weight set -- by taking off the brake its own placement pass ships with: SPEC_WEIGHT_NUMA_M",
+      "signature": "memory:engine_weight_placement:modify|memory:llama_cpp_model_placement:modify|runtime:engine_construction_log:modify",
+      "mechanism": "Two different roofline facts are conflated in one guard. Remoteness costs you the inter-node hop: a far page is read through the interconnect at a lower rate than a near one. Backing costs you the page cache: a mapped page is shared, not private, so it is read through the file-backed path, its attributes are the kernel's rather than the process's, and the measured difference on this host between 'bytes the page cache put somewhere' and 'bytes this thread wrote' is 11.1 vs 19.2 GB/s -- a 1.73x stream gap that survives when both sides are on the same node, because it is not about the node. The p",
+      "target_bottleneck": "memory -- the decode step's weight stream, which is essentially all of the timed wall: a b1 step reads the whole 988 MB and the panel is register-closed, so every millisecond is a byte arriving. The parent's [TAG_WEIGHT_NUMA] pass fixed the *far node* half of that with an anonymous copy first-touched on the compute thread, but left the pass gated on a remoteness census, so the *backing* half is still forfeited whenever the file's page cache happens to already sit on the executing node. Measured here: the mapping's own single-thread stream ceiling is 12.9-13.1 GB/s (the head sweep that closed the decode-bandwidth line), the same bytes in memory this thread wrote measured 19.2 GB/s, and this engine's b1 step went 74.60 ms (mapping) -> 59.86 ms (arena) with the thread on the same node in both arms -- i.e. 1.25x of the price is paid by the backing alone and has nothing to do with which node the pages were placed on.",
+      "preconditions": {},
+      "invariants": [
+        "the SPEC_WEIGHT_NUMA=0 kill switch (engine/llm.py:431) is kept and still has to be the way an arm gets the pre-parent behaviour byte-for-byte",
+        "the headroom guard WEIGHT_NUMA_HEADROOM = 3.0 tested before the copy is kept: an engine that cannot afford a second set of the weights declines, it does not fail",
+        "the per-request reselect behind SPEC_WEIGHT_NUMA_SELECT is kept, because a leg can arrive on the other node and the copy is only local to the thread that wrote it",
+        "no value changes: the pass is a memcpy of identical bytes and a pointer swap, so tier-1 must stay 0.00e+00 with the dtype histogram and engine.model census untouched",
+        "the GGML mapping stays mapped and readable after the swap, so any reader that still resolves a weight through the buffer base finds the same bytes"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "06873a75ff455db8-15cfb523d2825898-28",
+          "ratio": 1.0782322995857947,
+          "score": 1.8677957159366771,
+          "delivered": [
+            "prefetch"
+          ],
+          "claimed_not_delivered": [
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "32654f609a4d",
+      "title": "Broaden to the term every generation in this lineage has only ever *added* to -- the untimed construction window -- and to the single largest measured item insi",
+      "signature": "memory:engine_weight_arena_placement:keep|runtime:engine_tensor_census:keep|runtime:engine_tensor_census:modify",
+      "mechanism": "GGUFReader is a general metadata object model: it materialises every KV value, including the 2.5 MB token array as a numpy array of python strings and the 608 KB token_type array, and wraps every tensor in a Field with its shape/offset/dtype objects. The census needs three facts per tensor and gets them from a record layout that is 12 lines of struct format. The 4.83 s is therefore not I/O -- the file is in the page cache after the library's own load -- it is python object construction over ~2.6 M tokens plus 290 Field objects, and it sits on the critical path of the first named_parameters() c",
+      "target_bottleneck": "runtime -- artifact metadata parsing at construction. The roofline terms this lineage has worked are the prefill panel (register-closed, then load-issue-bound at 62.8-66.3 GF/s), the decode weight stream (just moved by the parent's arena), the tiled-FA walk, the elementwise triples and the per-request host machinery (priced at <=0.15%); none of them is the 29.27 s load_s objective, which every landing has only made longer: [TAG_WARM_INIT] warm legs, populate_scratch, the /proc/self/numa_maps census, and now a 942 MiB copy pass. Inside that window the largest single reducible item is this 4.83 s parse, which is 16.5% of load_s and is spent computing a product of three integers per tensor.",
+      "preconditions": {},
+      "invariants": [
+        "the engine.model contract is kept exactly: (name, _GgufParam) pairs, the dtype *name strings* the bindings produce, and numel = the product of the shape -- the grader's dtype histogram compares these and an integer-count change is a contract failure, not a slowdown",
+        "the GGUFReader path is kept as the fallback and must trigger on any exception, any version outside {2,3}, and any count mismatch -- the fast walk is an optimisation, never the only reader",
+        "no tensor *bytes* are read or interpreted by the census, so no value the model computes can differ; tier-1 must stay 0.00e+00",
+        "the memoisation in named_parameters stays, so a second call is still free and no caller can observe the rewrite"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "06873a75ff455db8-56e4597eacf1f70a-28",
+          "ratio": 1.0828646147356997,
+          "score": 1.875820163354163,
+          "delivered": [
+            "prefetch",
+            "reduced_precision",
+            "threads"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "721a2f535cd5",
+      "title": "Backtrack: undo the pin-after-load ordering this lineage chose for [TAG_NUMA_PIN] -- together with the residency veto it exists to feed -- and take the route th",
+      "signature": "memory:engine_model_load:guard|memory:engine_placement_gate:delete|runtime:engine_construction:modify|runtime:engine_decode_loop:keep",
+      "mechanism": "The parent's placement ladder has two ways to get the weight bytes on the local node: copy them into an anonymous arena, or fault the mapping there. It uses the first and *refuses* the second by construction -- the pin is deliberately placed after the load so that the census sees the pages the loader left, which is what makes the veto meaningful. Undo that one decision and the two mechanisms stop being alternatives: with the mask confined first, the mapping is local by accident of the faulting CPU, the census has no remote bytes to report, and the veto's only remaining job is affordability. Th",
+      "target_bottleneck": "runtime:engine/llm.py construction -- the weight *mapping*. Every timed step re-reads it (or the arena copied from it) and it is the only large region whose placement today depends on the order of two calls: the load faults the pages wherever the harness's mask pointed, and the pin then cannot move them, so a remote mapping is 'fixed' by copying 942 MiB.",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1 (SPEC_THREADS, as the grader exports it for both roles)",
+        "veto_live": "_place_weights_local still consults GgufTensorCensus residency (min_remote 0.02) and declines the copy when the mapping already reads local, and WEIGHT_NUMA_HEADROOM = 3.0 still guards the copy when it does not.",
+        "pin_reason_stated": "llm.py:636-642 records the reason for the current order: pinning before the load 'would let the pin place the file's pages, which can then read \"already local\" to the census and decline the copy the census is there to price' -- i.e. the ordering exists to protect the veto, not the placement.",
+        "policy_separate": "this is not a memory-policy bind and not a move_pages call: it changes one call's position and deletes one decision.",
+        "probe_survives": "_numa_select_run / _numa_assert_pin still answer 'which home' per request and per boundary."
+      },
+      "invariants": [
+        "cp.n_threads / n_threads_batch still read SPEC_THREADS as exported; nothing here uses the second, third or fourth core.",
+        "Tier-1 raw_tolerance 1e-4 with the observed 0.00e+00, identical F16x169 / F32x121 histogram and the same artifact: both weight homes are byte-identical images, so a choice of source changes no value.",
+        "The affordability guard (WEIGHT_NUMA_HEADROOM = 3.0 against the cgroup headroom helper) is kept; what is removed is the *residency* veto, which is the thing the undone ordering existed to feed.",
+        "The arena remains the preferred reader for the steps: no leg may be routed to the mapping because the copy was declined for a non-affordability reason."
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "b5ab34179656a0f5-b7ad7d4ba890340c-28",
+          "ratio": 1.0158961931412862,
+          "score": 1.9882023108951568,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6a4f1735824f",
+      "title": "Broaden the NUMA lever from the bytes to the reader. [TAG_WEIGHT_NUMA] spends 942 MiB and a third of load_s to get the weights onto one node and then re-asks, a",
+      "signature": "memory:llama_cpp_weight_placement:keep|runtime:engine_construction_affinity:add|runtime:engine_request_boundary:keep",
+      "mechanism": "Two identical sets of weight bytes live in two different places and the engine chooses between them per request, which concedes that it cannot control where it will be scheduled. Anonymous memory's placement is whoever touches it first, so pinning before the copy makes the arena local for the process's whole life, and the reselect's answer becomes constant: every step of every leg streams from the node whose rate was measured at 19.2 GB/s instead of inheriting whatever the page cache decided (11.1 GB/s). The 24 s probe that found no migration is not evidence about a 3 s leg in a process that a",
+      "target_bottleneck": "runtime -- the reader's placement, the one half of the locality problem the parent's line has only ever *reacted* to. The priced wall is a single thread streaming 988 MB per b1 step, and this lineage's biggest measured single win (1.8646 from 1.7189) came from moving those bytes; the residual is that the bytes sit on whichever node the constructing thread stood on while the reads happen on whichever node the kernel puts the request on. The per-request select closes the gap between requests and nothing at all closes it inside one: a b1_chat leg is 2.9 s and a b4_batch leg 5.2 s of continuously re-schedulable thread, and a mid-step migration pays the far rate for every step after it with no branch in the tree able to notice. The construction window and the kernel arms are both closed -- parse 4.86 s to 0.032 s landed, the panel is register-closed, the f32 replica measured 0.54-0.64x -- so the un-moved resource is the CPU set.",
+      "preconditions": {},
+      "invariants": [
+        "the thread count is untouched: SPEC_THREADS stays the only control of cp.n_threads / cp.n_threads_batch (engine/llm.py:477-480) and the grader's value of 1 is what the pin is priced against; nothing here parallelises the workload",
+        "the affinity mask is only ever *intersected* with what the process already had, never widened, and the pin refuses rather than pinning to an empty or single-CPU set -- the cgroup quota stays the effective limit",
+        "the per-request reselect behind SPEC_WEIGHT_NUMA_SELECT stays installed and is not deleted 'under the guise of simplification' -- it is the fall-back that keeps a refusal-to-pin at the parent's behaviour",
+        "no value changes: a mask and a page placement cannot alter a byte read or the order of an accumulation, so tier-1 must stay 0.00e+00 and the dtype histogram untouched",
+        "SPEC_NUMA_PIN=0 must give the parent's behaviour byte for byte, including the parent's reselect work per request"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "ca30c39e257260b6-8f5aa4affda9f871-28",
+          "ratio": 1.043326027049618,
+          "score": 1.9570919984918642,
+          "delivered": [
+            "compiled_kernel",
+            "threads"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "aa032344a92c",
+      "title": "Deepen the parent's moved term - pay cold work in the untimed construction window - by extending [TAG_WARM_INIT] (engine/llm.py LLMEngine._warm_init, rungs WARM",
+      "signature": "runtime:engine_warm_up:add_the_three_off_spec_rungs_to_the_rung_list_each_through_generate_with_2_new_tokens_so_the_fused_step_is_actually_entered_and_per_shape_pp_rung_2_tokens_total_to_cross_n_ubatch",
+      "mechanism": "every per-shape lazy state - graph build for each (n_tokens, n_outputs) shape including split-tail shapes, _BatchBuffers prime at b=8, logits-block first touch, fused-step side buffers, the one_chunk-vs-tiled FA branch crossing at nek1=64 - is paid by the first forward of a process regardless; the rungs move that same work from a graded request into construction, exactly as the parent's pin-before-load did for weight faults.",
+      "target_bottleneck": "host-side per-shape cold-start inside generate: measured request-1 premiums (off_long +23.3 ms vs -24.9 ms warm, off_batch8 +1.6 vs -3.4 ms) that the graded first request of each off-spec leg pays",
+      "preconditions": {
+        "batch_sizes_declared": [
+          1,
+          4
+        ],
+        "off_spec_shapes": "off_batch8 b=8 prompts 24-64; off_long b=1 prompts 900-1200; off_eos b=2 prompts 32-64 ignore_eos=False",
+        "n_threads": 1,
+        "current_rungs": "WARM_BATCHES=(1,4), WARM_PROMPT_LEN=2, WARM_STEPS={1:2,4:1} (engine/llm.py:110-112), call at _load",
+        "measured_rung_cost": "b8 rung 0.41 s, b4 0.23 s, b2 0.16 s; an >512-token pp rung costs ~6 s (11.4 ms/token)",
+        "load_s": "reported, not priced"
+      },
+      "invariants": [
+        "a",
+        " ",
+        "t",
+        "h",
+        "r",
+        "o"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "1a707d3fa007ee70-29d6092ea08c161a-35",
+          "ratio": 1.011640908056712,
+          "score": 2.0113467911944296,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "994648df6b4b",
+      "title": "Backtrack: undo this lineage's [TAG_WEIGHT_NUMA] map-then-copy decision (79de9e9, and the pin-before-load ordering e054bf8 built on top of it) which leaves the ",
+      "signature": "memory:model_loader:pread_tensor_ranges_straight_into_the_context_owned_anon_arena_instead_of_mapping_the_file_and_copying_cpp_src_llama_mmap_cpp_cpp_src_llama_model_cpp_lineage_files|runtime:engine_load:keep_place_weights_local_and_the_select_machinery_untouched_they_become_structurally_inert_one_home_always_local_the_populate_call_keeps_covering_the_fallback_path",
+      "mechanism": "the arena copy was the answer to 'the file maps on the wrong NUMA node'; reading straight into an anon arena answers it by construction - pages fault once on the pinned core at load, no mapping exists to be resident remotely, no per-request reselect can flip, and ~1 GB of duplicate residency leaves the working set. Timing is predicted null (reads already hit the arena at bandwidth ceiling); what it buys is the deletion of the dual-home surface that later placement plans keep tripping over.",
+      "target_bottleneck": "construction and residency of the weight path: 705 MiB mapped and 705 MiB copied, and the per-request residency question (select + assert_pin) that only exists because two homes can differ",
+      "preconditions": {
+        "two_homes": "arena copy is the read source; the mapping is covered by llama_model_populate_weights in warm init",
+        "headroom_guard": "arena bought whenever 3.0x st_size is affordable (census veto defaulted off since gen-30)",
+        "sibling_arena_read": "loader-direct read landed on a mirror: bit-exact, -944 MiB HWM, select flips structurally gone, 17-leg exactness",
+        "n_threads": 1,
+        "host_buft_pitfall": "this fork's CPU/arena buft returns a NULL device - guards must test buffer-is-host, not device equality"
+      },
+      "invariants": [
+        "h",
+        "e",
+        "a",
+        "d",
+        "r",
+        "o"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-v1-flash-1105",
+          "case_id": "1a707d3fa007ee70-590ba4a9c4c84035-35",
+          "ratio": 1.032028696174299,
+          "score": 2.051881838643857,
+          "delivered": [
+            "compiled_kernel",
+            "prefetch"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    }
+  ]
+}

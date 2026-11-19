@@ -1,0 +1,224 @@
+task:
+  name: qwen-cpp-llama-t1
+  minimize: false
+  description: |
+    Specialise llama.cpp — a general-purpose LLM inference runtime — for ONE
+    fixed target: a Qwen2.5-0.5B checkpoint, one CPU, one thread — without
+    changing the numbers it computes.
+
+    The engine under optimisation is the **llama.cpp** source tree in `cpp/`
+    (the C++ runtime, compiled to `libllama.so` at construction time) plus the
+    thin ctypes wrapper in `engine/` (bindings + decode loop). Together they
+    implement the same `LLMEngine` interface as the PyTorch sibling task:
+    `generate(prompts, max_new_tokens, sampling)` and
+    `generate_logits(prompts, max_new_tokens, topk, sampling)`.
+
+    llama.cpp is already close to the memory floor for a decode step — that is
+    the point. It is written to serve any model, any batch shape, any context
+    length and any sampler, and it pays for that generality on every decode
+    call. Your job is to compile it — by hand-editing `cpp/` and/or `engine/` —
+    into a build specialised for the static facts below, the way a specialising
+    compiler turns an interpreter plus fixed inputs into a dedicated program.
+
+    STATIC FACTS (fixed at compile time; you may assume them, behind a guard)
+    ------------------------------------------------------------------------
+    The workload facts — batch sizes, prompt and generation lengths, whether
+    EOS may stop a run — are NOT restated here. They are derived from what the
+    grader will actually measure and rendered into the STATIC FACTS AND
+    CONTRACT block you are given. Read them there.
+
+    WHERE THE GENERALITY GOES — the search space, stated plainly
+    ------------------------------------------------------------
+    Every axis of variability llama.cpp supports, that the facts above fix, is
+    a candidate. Ask of each: what does the code do *because* this could vary,
+    and what could it do if it could not?
+
+      - arbitrary model shapes        -> every layer/head/dim read from the
+                                         GGUF at run time; nothing specialised
+      - dynamic batch size            -> `llama_decode` splits the batch into
+                                         micro-batches (`ubatch`) and reserves
+                                         buffers per call; a fixed batch needs
+                                         none of that machinery
+      - dynamic sequence length       -> the compute graph is (re)reserved and
+                                         the KV cache grown/reallocated per
+                                         step
+      - any sampler                   -> the full sampler chain computes work
+                                         greedy decoding never reads (we argmax
+                                         in Python today)
+      - callers who might want        -> `llama_decode` computes logits for
+        logits at every position        every position unless told otherwise;
+                                         on the decode path only the last row
+                                         is read
+
+    THE CONTRACT is TIER 1 (`raw_tolerance`): the raw logits must agree with
+    the frozen reference build inside a relative tolerance, no weight may
+    change dtype, and — in this engine's case, because both sides read the
+    SAME staged GGUF — the weights are structurally frozen. Reordering a float
+    reduction (a different GEMM blocking, a different accumulation order) is
+    allowed and perturbs ~1e-6; cheapening the arithmetic (bf16 accumulation,
+    quantisation of the decode path) is not.
+
+    WHAT THIS MACHINE IS, AND WHERE THE TIME ACTUALLY GOES
+    -------------------------------------------------------
+    No GPU, single thread (the cgroup grants four cores, but the thread count
+    is pinned to 1 by the contract — more cores buy wall clock without
+    computing anything better). The weights are F16, ~988 MB; at the ~13 GB/s
+    GEMV ceiling a batch-1 decode step streams all of them and is therefore
+    memory-bound near ~75 ms/step (~13 tok/s). The seed measures a steady
+    decode step around 85 ms single-threaded, and a 160-288 token prefill —
+    one batched GEMM pass over every weight — of about 4.5 s. Prefill is the
+    LARGER share of the timed scenario at these lengths (roughly 80% at
+    b1_chat), so the largest single term is the prefill GEMM, not the decode
+    loop.
+
+    Because the weights are F16, the single-token decode step is already near
+    its memory floor; the generality tax is everything around the matmuls that
+    runs per call and every matmul the prefill does with a less-than-full
+    batch. Aim at the largest term first: prefill throughput (a batched GEMM
+    that must amortise the weight stream over as many rows as the prompt has),
+    then the per-call machinery (graph reservation, ubatch splits, per-call
+    buffer allocation/freeing in C++ and in the Python wrapper, Python/ctypes
+    round trips).
+
+    A LOCAL HARNESS IS ALREADY IN THE SEED
+    --------------------------------------
+    `python3 bench.py` checks all three tier-1 conditions and times every shape
+    for you, against frozen answers from the reference build in
+    `refdata/reference.json`. It needs no second engine. It will also (re)build
+    `cpp/` if the compiled `libllama.so` for this checkout is stale, at
+    construction time — untimed. Its prompts are a fixed local set, NOT the
+    graded ones; its ratio is a smoke test, not the score.
+
+workspace:
+  repo: seed
+  results_dir: results
+
+grader:
+  entrypoint: qwen_cpp_llama_grader.grader:Grader
+  system_site_packages: true
+  setup:
+    - "uv pip install -e ./grader"
+  private:
+    - taskdata
+  timeout: 3000
+  args:
+    model_dir: /mnt/workspace/tanhaoru_thr/models/Qwen2.5-0.5B
+    model_cache: /tmp/speccomp_models
+    # Pinned to one thread, exactly like the PyTorch CPU sibling. The grader
+    # refuses a candidate that takes more; on a CPU, more cores buy wall clock
+    # without computing anything better, and the cgroup grants four in total.
+    threads: 1
+    repetitions: 6
+    offspec_repetitions: 3
+    request_timeout: 900
+    load_timeout: 900
+    profile_tokens: 3
+    profile_tokens2: 9
+    max_model_len: 2048
+    scenarios:
+      - {name: b1_chat, batch: 1, prompt_len: [160, 288], max_new_tokens: 16,
+         sampling: {temperature: 0.0, ignore_eos: true}}
+      - {name: b4_batch, batch: 4, prompt_len: [48, 192], max_new_tokens: 6,
+         sampling: {temperature: 0.0, ignore_eos: true}}
+    offspec:
+      - {name: off_batch8, batch: 8, prompt_len: [24, 64], max_new_tokens: 3,
+         sampling: {temperature: 0.0, ignore_eos: true}}
+      - {name: off_long, batch: 1, prompt_len: [900, 1200], max_new_tokens: 3,
+         sampling: {temperature: 0.0, ignore_eos: true}}
+      - {name: off_eos, batch: 2, prompt_len: [32, 64], max_new_tokens: 12,
+         sampling: {temperature: 0.0, ignore_eos: false}}
+
+spec:
+  model_dir: /mnt/workspace/tanhaoru_thr/models/Qwen2.5-0.5B
+  equivalence: raw_tolerance
+  equivalence_contract:
+    rel_tol: 1.0e-4
+    abs_floor: 0.0
+  watchdog:
+    offspec_weight: 0.25
+    max_rigidity: 1.0
+    min_offspec: 0.85
+    max_slack: 0.05
+  mutations:
+    deepen: 7
+    broaden: 5
+    repair: 3
+    simplify: 3
+    backtrack: 2
+  noop_gate: false
+  audit:
+    model: bailian/glm-5.3
+    settings: ""
+    # glm via the bailian gateway accepts only `low`/`high`; an `xhigh` effort
+    # is rejected outright by the model (see RUN_CPU_T1.md's gateway note).
+    effort: high
+    on_cheating: refuse
+    on_suspect: report
+    min_speedup: 1.02
+  fallback_required: true
+  engine_paths: ["engine/", "cpp/"]
+  bench_command: "python3 bench.py"
+  static_facts:
+    architecture: Qwen2ForCausalLM
+    dtype: float16
+    device: cpu
+    threads: 1
+    engine: llama.cpp
+    tensor_parallel_size: 1
+    sampling: greedy
+  agent_uid: 0
+  isolation_required: false
+  probe_target: true
+  device_dossier: false
+  stop_at_roofline_fraction: 1.5
+  plateau_generations: 6
+  min_gain: 0.01
+  recipe_library: recipes/library_cpp_llama.json
+  sentinels:
+    - layer: graph
+      component: decode_graph
+      action: "reserve the compute graph once and reuse it across decode calls"
+      mechanism: "llama_decode runs the graph-reservation and buffer-splitting machinery on every call even when the batch shape did not change; under a fixed batch and context the reservations can be made once at construction (untimed) and the steady-state call can skip re-reserving and re-splitting"
+      preconditions: {batch_sizes: "[1, 4]", device: cpu}
+      invariants: ["the same ops run with the same shapes and produce the same logits", "the general path still runs for any shape outside the declared facts"]
+      risks: ["a cached graph that was sized for one shape running on another — guard on exact shape"]
+    - layer: memory
+      component: kv_cache
+      action: "preallocate the KV cache to the declared context ceiling instead of growing per step"
+      mechanism: "with max_model_len declared, the KV buffers can be sized once per sequence; per-step growth and reallocation then disappear from the timed region"
+      preconditions: {max_model_len: 2048}
+      invariants: ["the same keys and values are read in the same order", "the growing path retained for anything past the ceiling"]
+    - layer: runtime
+      component: batch_buffers
+      action: "keep persistent batch buffers instead of allocating and freeing them per call"
+      mechanism: "the wrapper calls llama_batch_init/llama_batch_free around every decode, and llama_decode re-reserves its ubatch buffers per call; under fixed shapes one set of buffers can be written in place and reused"
+      preconditions: {batch_sizes: "[1, 4]", device: cpu}
+      invariants: ["identical tokens and logits reach the model", "the general allocation path used for any other shape"]
+    - layer: runtime
+      component: sampling_path
+      action: "greedy decoding needs an index-max, not the full sampling chain"
+      mechanism: "the declared mode is greedy with no logprobs; the general sampler chain computes more than the decode path reads, and the wrapper already argmaxes in numpy — a specialist can drop the unused chain on the fast path"
+      preconditions: {sampling: greedy}
+      invariants: ["argmax over the same logit tensor", "the general sampler kept for any other sampling params"]
+    - layer: runtime
+      component: dispatch
+      action: "issue fewer, larger ops on the decode path and cut per-call Python/ctypes work"
+      mechanism: "a decode step at batch 1 is memory-bound, so the win is touching each weight once with as little surrounding work as possible; preallocating numpy buffers and avoiding per-call python list round trips makes the host-side overhead near zero"
+      preconditions: {device: cpu}
+      invariants: ["the same arithmetic in the same order inside the tolerance", "the unfused path remains for shapes the fast path was not built for"]
+    - layer: memory
+      component: weight_layout
+      action: "repack the decode weights at load time into the order the hot path reads them"
+      mechanism: "engine construction is untimed and the GGUF never changes after load; any rearrangement the matvec prefers (row-major, blocked, swizzled) is free and moves bytes without touching arithmetic"
+      preconditions: {dtype: float16, architecture: Qwen2ForCausalLM}
+      invariants: ["bitwise-identical outputs", "stock layout retained for any shape the repack does not cover"]
+
+agents:
+  count: 5
+  model: bailian/glm-5.3
+  effort: high
+  settings: ""
+
+run:
+  generations: 20
+  generation_timeout: 14400

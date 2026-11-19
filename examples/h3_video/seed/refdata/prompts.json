@@ -1,0 +1,9 @@
+{
+  "_note": "LOCAL prompts for the seed's own bench.py only. Deliberately disjoint from the graded pool in taskdata/prompts.json, and keyed with LOCAL_INDEX_OFFSET=10000 so a local key can never collide with a graded one. Timing here is representative; the authoritative quality gate is the grader's.",
+  "prompts": [
+    "A cyclist coasts down a hill road at sunrise, tyres humming on wet tarmac.",
+    "Steam rises from a street cart as the vendor ladles broth into a paper bowl.",
+    "A librarian wheels a cart between tall shelves, wheels squeaking on parquet.",
+    "Waves break against a breakwater while a bell buoy rocks in the swell."
+  ]
+}

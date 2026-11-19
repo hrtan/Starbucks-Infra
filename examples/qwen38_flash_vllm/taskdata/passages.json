@@ -1,0 +1,14 @@
+{
+  "passages": [
+    {
+      "name": "code",
+      "file": "code.u32",
+      "length": 2000000
+    },
+    {
+      "name": "prose",
+      "file": "prose.u32",
+      "length": 750000
+    }
+  ]
+}

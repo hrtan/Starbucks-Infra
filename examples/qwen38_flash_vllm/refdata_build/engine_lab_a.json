@@ -1,0 +1,18 @@
+{
+  "quantization": "modelopt",
+  "max_model_len": 131072,
+  "gpu_memory_utilization": 0.92,
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "enable_prefix_caching": false,
+  "disable_log_stats": true,
+  "max_num_batched_tokens": 16384,
+  "speculative_config": {
+    "method": "mtp",
+    "num_speculative_tokens": 1
+  },
+  "limit_mm_per_prompt": {
+    "image": 8
+  },
+  "model": "/tmp/q38nvme"
+}

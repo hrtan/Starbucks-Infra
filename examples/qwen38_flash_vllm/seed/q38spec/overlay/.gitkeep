@@ -1,0 +1,5 @@
+A candidate puts overlaid upstream files here, at the same relative path:
+
+    vllm/v1/worker/gpu_model_runner.py
+
+and q38spec.install() makes every `vllm.*` import resolve here first.

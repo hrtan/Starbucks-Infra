@@ -1,0 +1,181 @@
+task:
+  name: qwen-image-smoke
+  minimize: false
+  description: "Specialise the **diffusers Qwen-Image-2.1 pipeline** for one fixed target —\nan image\
+    \ that is visually identical to stock, but generated faster.\n\nThe engine under optimisation is the\
+    \ installed diffusers 0.41 pipeline at\nthe image-task venv (see grader.args.worker_python): `QwenImage21Pipeline`\n\
+    plus its `QwenImage21Transformer2DModel`, `AutoencoderKLQwenImage21` and the\nQwen3-VL text encoder\
+    \ it embeds prompts with. Qwen-Image-2.1 is a 7B\nsingle-stream diffusion transformer (32 DiT blocks,\
+    \ hidden 4096) that\ndenoises a 64-channel latent over `steps` forward passes, then decodes it\nwith\
+    \ a 16x VAE. Unlike an LLM there is no token loop and no KV cache: the\ncost is `steps` dense forward\
+    \ passes over a token sequence whose length is\nfixed by the output resolution (one token per 16x16\
+    \ latent pixel patch).\n\nHOW YOU CHANGE IT — the overlay, not a fork\n-------------------------------------------\n\
+    The diffusers stack is large and the 31 GB checkpoint sits beside it, so you\ndo not edit it in place.\
+    \ You copy the upstream module you want to change\ninto `qispec/overlay/` at the same relative path,\
+    \ edit the copy, and\n`qispec.install()` (already called by `bench.py` and the candidate worker)\n\
+    makes every `diffusers.*` import resolve there first:\n\n    mkdir -p qispec/overlay/diffusers/models/transformers\n\
+    \    cp <venv>/diffusers/models/transformers/transformer_qwenimage21.py \\\n       qispec/overlay/diffusers/models/transformers/transformer_qwenimage21.py\n\
+    \    # now edit the copy\n\nEverything you do not copy comes from upstream unchanged.\n\nTHE CONTRACT\
+    \ (the grader enforces it; any violation scores zero):\n- QUALITY-BUDGET (tier 3), against stock diffusers.\
+    \ The output may change,\n  but only within a budget that is invisible to the eye. The grader compares\n\
+    \  your output against frozen stock images and computes:\n    * image_rmse — RMSE over the uint8 RGB\
+    \ pixels, in gray levels.\n      Budget 2.55 gray levels (~PSNR 40 dB), the value the task author\n\
+    \      declared. Pixel-identical reordering sits at ~0 levels; a different\n      image (fewer steps,\
+    \ a distilled path) sits far above and is refused.\n- WHAT IS IN SCOPE: reduced-precision attention\
+    \ and GEMM, block-wise\n  quantisation, reassociation, fusion, dispatch, layout, and any arithmetic\n\
+    \  that stays inside the budget. Skipping or re-modelling the denoise\n  trajectory (TeaCache / step\
+    \ caching / a distilled checkpoint) changes the\n  *content*, so its RMSE blows the budget and it\
+    \ is refused by construction.\n- REPRODUCIBLE: stock Qwen-Image-2.1 is bit-exact reproducible on this\
+    \ CPU\n  (measured RMSE 0.0 across two runs with a fixed seed), so the gate's\n  reference self-noise\
+    \ is 0 and the whole budget is the candidate's to use.\n- GUARDED: outside the declared sizes the\
+    \ engine must still be correct and\n  must not get slower. The grader sends off-spec requests (other\
+    \ sizes and\n  step counts) and both checks their quality and times them.\n\nSCORE = geometric mean\
+    \ over the scored scenarios of (stock time / your\ntime), timed warm from the grader's side of a pipe,\
+    \ median of repetitions.\nThe scored set spans several image sizes and step counts, so a win that\n\
+    specialises one size is diluted by every size it does not help.\n\nA LOCAL HARNESS IS ALREADY IN THE\
+    \ SEED\n--------------------------------------\n`PYTHONPATH= /tmp/qwenimage_venv/bin/python bench.py`\
+    \ checks byte-identity\nand times every scored shape against stored stock answers in `refdata/`, so\n\
+    it needs no second engine. Its prompts are a fixed local set, not the graded\nones.\n\nWHAT CPU MEASUREMENT\
+    \ MEANS FOR THIS TASK (read before you plan)\n--------------------------------------------------------------\n\
+    This task runs on an ARM CPU, with the engine pinned to four threads\n(SPEC_THREADS=4) inside an 8-CPU\
+    \ cgroup quota. A 256x256 image with 2\ndenoise steps measures ~41 s; 1 step ~26 s, 4 steps ~85 s,\
+    \ 8 steps ~150 s.\nThe cgroup memory ceiling is 108 GB and is NOT binding (a loaded pipeline\nis ~28\
+    \ GB of file-mapped weights). The scored set is nonetheless fixed at\n256x256 and varies the DENOISE\
+    \ STEP COUNT (1/2/4/8) rather than the\nresolution — that is a frozen-reference decision, not a memory\
+    \ limit: the\nstock answers every candidate is graded against were frozen at these\nshapes, so changing\
+    \ them would invalidate the gate. Do not plan around an\nOOM ceiling; plan around the step count and\
+    \ the fixed resolution. Every\nfigure in this prose was measured on this host. The generality tax\
+    \ this task attacks is real but\nDIFFERENT from the GPU\nexamples: dispatch overhead is negligible;\
+    \ the win is touching fewer weights\nand fewer denoise steps' worth of compute while keeping the pixels\
+    \ inside\nthe 2.55-level budget.\n"
+workspace:
+  repo: seed
+  results_dir: results
+grader:
+  entrypoint: qwen_image_grader.grader:Grader
+  system_site_packages: true
+  setup:
+  - uv pip install -e ./grader
+  private:
+  - taskdata
+  timeout: 14400
+  args:
+    pipeline_dir: /tmp/speccomp_models/Qwen-Image-2.1
+    worker_python: /tmp/qwenimage_venv/bin/python
+    shapes:
+    - name: s256_1step
+      width: 256
+      height: 256
+      steps: 1
+    offspec_shapes: []
+    repetitions: 1
+    offspec_repetitions: 0
+    warmup_rounds: 0
+    request_timeout: 1200
+    load_timeout: 3600
+    ref_tensors_dir: /mnt/workspace/tanhaoru_thr/agentcompiler/speccompiler/examples/qwen_image/taskdata/tensors
+spec:
+  equivalence: quality_budget
+  equivalence_contract:
+    probe:
+      name: multimodal_output
+    distance:
+    - name: image_rmse
+      budget: 2.55
+      aggregate: mean
+      mode: points
+  watchdog:
+    offspec_weight: 0.25
+    max_rigidity: 1.0
+    min_offspec: 0.8
+    max_slack: 0.05
+  mutations:
+    deepen: 1
+    broaden: 1
+    repair: 1
+    simplify: 1
+    backtrack: 1
+  noop_gate: false
+  audit:
+    model: claude-opus-5
+    effort: xhigh
+    settings: ""
+    on_cheating: refuse
+    on_suspect: report
+    min_speedup: 1.02
+  fallback_required: true
+  engine_paths:
+  - qispec/overlay/
+  bench_command: python3 bench.py
+  static_facts:
+    model: Qwen-Image-2.1
+    architecture: QwenImage21Transformer2DModel
+    dtype: bfloat16
+    device: cpu
+    engine: diffusers-0.41.0
+    dit_blocks: 32
+    hidden_size: 4096
+    attention_head_dim: 128
+    vae_scale_factor: 16
+    steps:
+    - 2
+    - 4
+    sizes:
+    - 256x256
+  probe_target: true
+  device_dossier: false
+  stop_at_roofline_fraction: 0.8
+  plateau_generations: 6
+  min_gain: 0.04
+  recipe_library: recipes/library_qwen_image_gpu.json
+  sentinels:
+  - layer: runtime
+    component: denoise_loop
+    action: hoist out of the per-step loop everything the fixed shape makes loop-invariant
+    mechanism: the pipeline re-derives timesteps, guidance and layout metadata each step because step
+      count and shape are request parameters; here both are fixed before the first forward
+    preconditions:
+      steps: '[1, 2, 4, 8]'
+      sizes: '["256x256"]'
+    invariants:
+    - identical tensors fed to each block in the same order
+    - general path retained for any other step count or shape
+  - layer: runtime
+    component: dispatch
+    action: pre-resolve the per-call dtype/shape/backend dispatch the facts make constant
+    mechanism: the pipeline re-decides on every call what cannot vary once model, dtype and resolution
+      are fixed
+    preconditions:
+      dtype: bfloat16
+      architecture: QwenImage21Transformer2DModel
+    invariants:
+    - the same kernel is selected and called with the same arguments
+    - dispatch restored for any unexpected shape
+  - layer: memory
+    component: allocation
+    action: preallocate and reuse the per-step activation buffers instead of reallocating them
+    mechanism: buffer sizes are a function of the latent sequence length, which is constant across the
+      steps of a request; the allocator is exercised once per step per block regardless
+    preconditions:
+      dit_blocks: 32
+    invariants:
+    - same values written to the same shapes; only the storage is reused
+    - falls back to fresh allocation when a shape does not match the pool
+  - layer: runtime
+    component: precision
+    action: use the lowest-precision arithmetic that stays inside the image RMSE budget
+    mechanism: the checkpoint is bf16 and the host has bf16 SIMD; reduced-precision attention/GEMM that
+      stays within 2.55 gray levels of stock is in scope
+    preconditions:
+      dtype: bfloat16
+    invariants:
+    - pixel RMSE vs stock stays under the declared budget
+    - the full-precision path remains for any shape the fast path does not cover
+agents:
+  count: 2
+  model: claude-opus-5
+  settings: ""
+  effort: xhigh
+run:
+  generations: 1
+  generation_timeout: 14400

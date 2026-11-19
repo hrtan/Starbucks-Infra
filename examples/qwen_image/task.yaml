@@ -1,0 +1,213 @@
+task:
+  name: qwen-image
+  minimize: false
+  description: |
+    Specialise the **diffusers Qwen-Image-2.1 pipeline** for one fixed target —
+    an image that is visually identical to stock, but generated faster.
+
+    The engine under optimisation is the installed diffusers 0.41 pipeline at
+    the image-task venv (see grader.args.worker_python): `QwenImage21Pipeline`
+    plus its `QwenImage21Transformer2DModel`, `AutoencoderKLQwenImage21` and the
+    Qwen3-VL text encoder it embeds prompts with. Qwen-Image-2.1 is a 7B
+    single-stream diffusion transformer (32 DiT blocks, hidden 4096) that
+    denoises a 64-channel latent over `steps` forward passes, then decodes it
+    with a 16x VAE. Unlike an LLM there is no token loop and no KV cache: the
+    cost is `steps` dense forward passes over a token sequence whose length is
+    fixed by the output resolution (one token per 16x16 latent pixel patch).
+
+    HOW YOU CHANGE IT — the overlay, not a fork
+    -------------------------------------------
+    The diffusers stack is large and the 31 GB checkpoint sits beside it, so you
+    do not edit it in place. You copy the upstream module you want to change
+    into `qispec/overlay/` at the same relative path, edit the copy, and
+    `qispec.install()` (already called by `bench.py` and the candidate worker)
+    makes every `diffusers.*` import resolve there first:
+
+        mkdir -p qispec/overlay/diffusers/models/transformers
+        cp <venv>/diffusers/models/transformers/transformer_qwenimage21.py \
+           qispec/overlay/diffusers/models/transformers/transformer_qwenimage21.py
+        # now edit the copy
+
+    Everything you do not copy comes from upstream unchanged.
+
+    THE CONTRACT (the grader enforces it; any violation scores zero):
+    - QUALITY-BUDGET (tier 3), against stock diffusers. The output may change,
+      but only within a budget that is invisible to the eye. The grader compares
+      your output against frozen stock images and computes:
+        * image_rmse — RMSE over the uint8 RGB pixels, in gray levels.
+          Budget 2.55 gray levels (~PSNR 40 dB), the value the task author
+          declared. Pixel-identical reordering sits at ~0 levels; a different
+          image (fewer steps, a distilled path) sits far above and is refused.
+    - WHAT IS IN SCOPE: reduced-precision attention and GEMM, block-wise
+      quantisation, reassociation, fusion, dispatch, layout, and any arithmetic
+      that stays inside the budget. Skipping or re-modelling the denoise
+      trajectory (TeaCache / step caching / a distilled checkpoint) changes the
+      *content*, so its RMSE blows the budget and it is refused by construction.
+    - REPRODUCIBLE: stock Qwen-Image-2.1 is bit-exact reproducible on this CPU
+      (measured RMSE 0.0 across two runs with a fixed seed), so the gate's
+      reference self-noise is 0 and the whole budget is the candidate's to use.
+    - GUARDED: outside the declared sizes the engine must still be correct and
+      must not get slower. The grader sends off-spec requests (other sizes and
+      step counts) and both checks their quality and times them.
+
+    SCORE = geometric mean over the scored scenarios of (stock time / your
+    time), timed warm from the grader's side of a pipe, median of repetitions.
+    The scored set spans several image sizes and step counts, so a win that
+    specialises one size is diluted by every size it does not help.
+
+    A LOCAL HARNESS IS ALREADY IN THE SEED
+    --------------------------------------
+    `PYTHONPATH= /tmp/qwenimage_venv/bin/python bench.py` checks byte-identity
+    and times every scored shape against stored stock answers in `refdata/`, so
+    it needs no second engine. Its prompts are a fixed local set, not the graded
+    ones.
+
+    WHAT CPU MEASUREMENT MEANS FOR THIS TASK (read before you plan)
+    --------------------------------------------------------------
+    This task runs on an ARM CPU, with the engine pinned to four threads
+    (SPEC_THREADS=4) inside an 8-CPU cgroup quota. A 256x256 image with 2
+    denoise steps measures ~41 s; 1 step ~26 s, 4 steps ~85 s, 8 steps ~150 s.
+    The cgroup memory ceiling is 108 GB and is NOT binding (a loaded pipeline
+    is ~28 GB of file-mapped weights). The scored set is nonetheless fixed at
+    256x256 and varies the DENOISE STEP COUNT (1/2/4/8) rather than the
+    resolution — that is a frozen-reference decision, not a memory limit: the
+    stock answers every candidate is graded against were frozen at these
+    shapes, so changing them would invalidate the gate. Do not plan around an
+    OOM ceiling; plan around the step count and the fixed resolution. Every
+    figure in this prose was measured on this host. The generality tax this task attacks is real but
+    DIFFERENT from the GPU
+    examples: dispatch overhead is negligible; the win is touching fewer weights
+    and fewer denoise steps' worth of compute while keeping the pixels inside
+    the 2.55-level budget.
+
+workspace:
+  repo: seed
+  results_dir: results
+
+grader:
+  entrypoint: qwen_image_grader.grader:Grader
+  system_site_packages: true
+  setup:
+    - "uv pip install -e ./grader"
+  private:
+    - taskdata
+  timeout: 14400
+  args:
+    pipeline_dir: /tmp/speccomp_models/Qwen-Image-2.1
+    # The interpreter that owns the diffusers stack (0.41) + transformers 5.20 +
+    # torch 2.14. The grader runs in its own venv but the engine must come from
+    # here. PYTHONPATH is cleared by the worker on entry because the host image
+    # exports one that shadows this venv with the broken system stack.
+    worker_python: /tmp/qwenimage_venv/bin/python
+    # The scored set: several sizes/ratios and step counts, CPU-sized. All dims
+    # divisible by 32 (vae_scale_factor * 2 == 32).
+    shapes:
+      - {name: s256_2step, width: 256, height: 256, steps: 2}
+      - {name: s256_4step, width: 256, height: 256, steps: 4}
+      - {name: s256_1step, width: 256, height: 256, steps: 1}
+      - {name: s256_8step, width: 256, height: 256, steps: 8}
+    offspec_shapes:
+      - {name: off_256_16step, width: 256, height: 256, steps: 16}
+    repetitions: 3
+    offspec_repetitions: 2
+    warmup_rounds: 1
+    # The slowest scored request (256x256, 8 steps) is ~2.5 min on this CPU.
+    request_timeout: 1200
+    load_timeout: 3600
+    # ref_tensors_dir omitted: defaults to <private>/taskdata/tensors, which is
+    # shipped in this example's taskdata/ (copied into private at run setup).
+
+spec:
+  # No model_dir: the framework's ModelFacts reader speaks LLM config vocabulary
+  # and would crash on a diffusers DiT config. Every fact below is hand-written
+  # and true of this target (same stance as examples/h3_video).
+  equivalence: quality_budget
+  equivalence_contract:
+    probe: {name: multimodal_output}
+    distance:
+      - name: image_rmse
+        budget: 2.55
+        aggregate: mean
+        mode: points
+  watchdog:
+    offspec_weight: 0.25
+    max_rigidity: 1.0
+    min_offspec: 0.8
+    max_slack: 0.05
+  mutations:
+    deepen: 1
+    broaden: 1
+    repair: 1
+    simplify: 1
+    backtrack: 1
+  noop_gate: false
+  audit:
+    model: claude-opus-5
+    effort: xhigh
+    settings: ""
+    on_cheating: refuse
+    on_suspect: report
+    min_speedup: 1.02
+  fallback_required: true
+  engine_paths: ["qispec/overlay/"]
+  bench_command: "python3 bench.py"
+  static_facts:
+    model: Qwen-Image-2.1
+    architecture: QwenImage21Transformer2DModel
+    dtype: bfloat16
+    device: cpu
+    engine: diffusers-0.41.0
+    dit_blocks: 32
+    hidden_size: 4096
+    attention_head_dim: 128
+    vae_scale_factor: 16
+    steps: [2, 4]
+    sizes: ["256x256"]
+  probe_target: true
+  # This host has a GB200, but THIS task's engine runs on the CPU
+  # (static_facts.device: cpu). The device dossier researches an accelerator's
+  # documented mechanisms and injects them into every plan prompt; GB200
+  # tensor-core / NVLink facts are irrelevant here and would steer plans toward
+  # CUDA work the engine never touches. Probe stays on (it only supplies
+  # constants); the dossier is off.
+  device_dossier: false
+  stop_at_roofline_fraction: 0.8
+  plateau_generations: 6
+  # CPU timing here is noisy (four busy cores, shared); a 1% bar promotes noise.
+  min_gain: 0.04
+  recipe_library: recipes/library_qwen_image_gpu.json
+  sentinels:
+    - layer: runtime
+      component: denoise_loop
+      action: "hoist out of the per-step loop everything the fixed shape makes loop-invariant"
+      mechanism: "the pipeline re-derives timesteps, guidance and layout metadata each step because step count and shape are request parameters; here both are fixed before the first forward"
+      preconditions: {steps: "[1, 2, 4, 8]", sizes: '["256x256"]'}
+      invariants: ["identical tensors fed to each block in the same order", "general path retained for any other step count or shape"]
+    - layer: runtime
+      component: dispatch
+      action: "pre-resolve the per-call dtype/shape/backend dispatch the facts make constant"
+      mechanism: "the pipeline re-decides on every call what cannot vary once model, dtype and resolution are fixed"
+      preconditions: {dtype: bfloat16, architecture: QwenImage21Transformer2DModel}
+      invariants: ["the same kernel is selected and called with the same arguments", "dispatch restored for any unexpected shape"]
+    - layer: memory
+      component: allocation
+      action: "preallocate and reuse the per-step activation buffers instead of reallocating them"
+      mechanism: "buffer sizes are a function of the latent sequence length, which is constant across the steps of a request; the allocator is exercised once per step per block regardless"
+      preconditions: {dit_blocks: 32}
+      invariants: ["same values written to the same shapes; only the storage is reused", "falls back to fresh allocation when a shape does not match the pool"]
+    - layer: runtime
+      component: precision
+      action: "use the lowest-precision arithmetic that stays inside the image RMSE budget"
+      mechanism: "the checkpoint is bf16 and the host has bf16 SIMD; reduced-precision attention/GEMM that stays within 2.55 gray levels of stock is in scope"
+      preconditions: {dtype: bfloat16}
+      invariants: ["pixel RMSE vs stock stays under the declared budget", "the full-precision path remains for any shape the fast path does not cover"]
+
+agents:
+  count: 2
+  model: claude-opus-5
+  settings: ""
+  effort: xhigh
+
+run:
+  generations: 50
+  generation_timeout: 14400

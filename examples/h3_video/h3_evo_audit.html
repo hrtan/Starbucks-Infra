@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>H3 进化溯源审计</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700&display=swap">
+<style>
+/* Layout: single reading column (~1080px) of numbered report sections; every finding is a table in its own scroll box. */
+:root{
+  --bg:#f6f7f9; --surface:#ffffff; --ink:#18202b; --muted:#5b6676; --rule:#d9dee6; --tint:#eef2f7;
+  --accent:#1f5f8b;
+  --yes:#1e7a4f; --yes-bg:#e3f3ea; --part:#9a6a00; --part-bg:#fbf0d6; --no:#a83a32; --no-bg:#f8e3e1;
+  --f-display:"Newsreader","Noto Serif SC",Georgia,serif;
+  --f-body:"IBM Plex Sans","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --f-mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#12161c; --surface:#1a2029; --ink:#e4e8ee; --muted:#9aa5b4; --rule:#2c3440; --tint:#202834;
+  --accent:#6fb0dd;
+  --yes:#6fcf9b; --yes-bg:#173326; --part:#e2b75a; --part-bg:#3a2e12; --no:#ef8f86; --no-bg:#3d1f1c;
+  color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#12161c; --surface:#1a2029; --ink:#e4e8ee; --muted:#9aa5b4; --rule:#2c3440; --tint:#202834;
+  --accent:#6fb0dd;
+  --yes:#6fcf9b; --yes-bg:#173326; --part:#e2b75a; --part-bg:#3a2e12; --no:#ef8f86; --no-bg:#3d1f1c;
+  color-scheme:dark}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15px;line-height:1.65}
+.wrap{max-width:1080px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:40px 72px;display:flex;flex-direction:column;gap:44px}
+header{display:flex;flex-direction:column;gap:12px;border-bottom:1px solid var(--rule);padding-bottom:28px}
+.eyebrow{font-family:var(--f-mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+h1{font-family:var(--f-display);font-weight:600;font-size:clamp(28px,4vw,40px);line-height:1.2;margin:0;text-wrap:balance}
+h2{font-family:var(--f-display);font-weight:600;font-size:24px;line-height:1.3;margin:0;text-wrap:balance;display:flex;gap:12px;align-items:baseline}
+h2 .n{font-family:var(--f-mono);font-size:14px;color:var(--accent);font-weight:500}
+h3{font-size:16px;font-weight:600;margin:0}
+p{margin:0;max-width:72ch}
+.meta{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:13px;color:var(--muted)}
+.meta code{font-family:var(--f-mono);font-size:12.5px;color:var(--ink)}
+section{display:flex;flex-direction:column;gap:16px}
+.sub{display:flex;flex-direction:column;gap:10px}
+.lede{color:var(--muted)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.kpi{background:var(--surface);border:1px solid var(--rule);border-radius:6px;padding:14px 16px;display:flex;flex-direction:column;gap:4px}
+.kpi b{font-family:var(--f-mono);font-size:24px;font-weight:500;font-variant-numeric:tabular-nums}
+.kpi span{font-size:13px;color:var(--muted)}
+.tbl{overflow-x:auto;background:var(--surface);border:1px solid var(--rule);border-radius:6px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;vertical-align:top;padding:9px 12px;border-bottom:1px solid var(--rule)}
+tr:last-child td{border-bottom:none}
+thead th{background:var(--tint);font-weight:600;font-size:13px;white-space:nowrap}
+td.num,th.num{text-align:right;font-family:var(--f-mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+td.c{white-space:nowrap;font-family:var(--f-mono);font-size:13px}
+tr.hl td{background:color-mix(in srgb,var(--accent) 7%,transparent)}
+code{font-family:var(--f-mono);font-size:.9em;background:var(--tint);padding:1px 5px;border-radius:3px;word-break:break-word}
+.chip{display:inline-block;font-size:12px;font-weight:600;padding:2px 8px;border-radius:999px;white-space:nowrap}
+.y{color:var(--yes);background:var(--yes-bg)} .p{color:var(--part);background:var(--part-bg)} .x{color:var(--no);background:var(--no-bg)}
+.note{border-left:3px solid var(--accent);background:var(--surface);padding:12px 16px;display:flex;flex-direction:column;gap:6px}
+.note.warn{border-left-color:var(--part)}
+ul{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;max-width:80ch}
+.legend{display:flex;flex-wrap:wrap;gap:10px;font-size:13px;color:var(--muted);align-items:center}
+footer{font-size:13px;color:var(--muted);border-top:1px solid var(--rule);padding-top:16px}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+<header>
+  <div class="eyebrow">speccomp · h3_video · tier 3 质量预算</div>
+  <h1>H3 视频管线进化溯源审计</h1>
+  <p class="lede">deepseek-v4.1-flash 驱动的 33 代进化：每次进步来自什么改动，这些改动能否靠 vLLM-Omni 参数直接做到，以及它们和 TVM 这类编译器的分工边界。</p>
+  <div class="meta">
+    <span>Run：<code>/tmp/speccomp_runs/h3-gold-30g</code></span>
+    <span>模型：<code>bailian/deepseek-v4.1-flash-1017</code>，effort=max</span>
+    <span>配置：5 plans/gen，top-1 实现</span>
+    <span>硬件：GB200</span>
+  </div>
+</header>
+
+<section>
+  <h2><span class="n">01</span>结论摘要</h2>
+  <div class="kpis">
+    <div class="kpi"><b>1.737×</b><span>progress.csv 中的 best（第 33 代）</span></div>
+    <div class="kpi"><b>4</b><span>次进步：gen 1 / 3 / 11 / 25</span></div>
+    <div class="kpi"><b>≈1.68×</b><span>来自改变输出的近似（步缓存加 FP8）</span></div>
+    <div class="kpi"><b>≈1.14×</b><span>来自无损的系统工程（VAE 加尾部）</span></div>
+  </div>
+  <ul>
+    <li>贡献最大的一步（gen 1，约 1.56×）基本是手写重写了上游已有的 cache-dit / DBCache，只多了几条按步数比例设置的护栏。</li>
+    <li>FP8 在上游有开关（<code>quantization_config="fp8"</code>）。agent 额外做的是按去噪步数分段的精度调度，这一点是过质量门必需的。</li>
+    <li>真正靠参数做不到的是 VAE 批量解码、音视频尾部并行等系统工程，但合计只贡献约 1.14×。</li>
+    <li>按 TVM 的分工：大头收益来自语义层近似，编译器的合约不允许做；TVM 能覆盖的是收益较小的无损工程优化。</li>
+  </ul>
+</section>
+
+<section>
+  <h2><span class="n">02</span>进化轨迹</h2>
+  <div class="sub">
+    <h3>四次进步</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>代</th><th class="num">best（progress）</th><th class="num">attempt 单次分</th><th class="num">相对父代</th><th>overlay 模块</th><th>改动性质</th></tr></thead>
+      <tbody>
+        <tr><td class="c">-1</td><td class="num">0.997</td><td class="num">0.998</td><td class="num">—</td><td>—</td><td>baseline</td></tr>
+        <tr class="hl"><td class="c">1</td><td class="num">1.391</td><td class="num">1.559</td><td class="num">+56.2%</td><td><code>minimax_h3_transformer.py</code></td><td>跨步缓存，近似计算，改变输出</td></tr>
+        <tr><td class="c">3</td><td class="num">1.502</td><td class="num">1.684</td><td class="num">+8.0%</td><td>同上</td><td>FP8 GEMM，降精度，改变输出</td></tr>
+        <tr><td class="c">11</td><td class="num">1.708</td><td class="num">1.898</td><td class="num">+12.7%</td><td>+ <code>vae_temporal.py</code></td><td>VAE 解码工程优化，无损</td></tr>
+        <tr><td class="c">25</td><td class="num">1.737</td><td class="num">1.921</td><td class="num">+1.2%</td><td>+ <code>pipeline_minimax_h3.py</code></td><td>请求尾部并行，无损</td></tr>
+      </tbody>
+    </table></div>
+    <p class="lede">progress.csv 的 best 与 attempt 单次分一直相差约 0.18，champion 应该用的是另一套口径（重测或 off-spec 惩罚），未展开核实。</p>
+  </div>
+  <div class="sub">
+    <h3>各场景加速比（stock 时间 / 候选时间）</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>代</th><th class="num">448 / 4s / 50步</th><th class="num">672 / 4s / 50步</th><th class="num">832 / 4s / 32步</th><th class="num">448 / 8s / 20步</th><th class="num">256竖屏 / 8步</th><th class="num">448 / 4s / 6步</th></tr></thead>
+      <tbody>
+        <tr><td class="c">-1</td><td class="num">0.999</td><td class="num">1.001</td><td class="num">1.001</td><td class="num">0.998</td><td class="num">0.994</td><td class="num">0.995</td></tr>
+        <tr><td class="c">1</td><td class="num">2.027</td><td class="num">2.012</td><td class="num">1.973</td><td class="num">1.753</td><td class="num">1.011</td><td class="num">1.008</td></tr>
+        <tr><td class="c">3</td><td class="num">2.198</td><td class="num">2.157</td><td class="num">2.092</td><td class="num">1.836</td><td class="num">1.121</td><td class="num">1.116</td></tr>
+        <tr><td class="c">11</td><td class="num">2.334</td><td class="num">2.368</td><td class="num">2.360</td><td class="num">2.063</td><td class="num">1.331</td><td class="num">1.306</td></tr>
+        <tr><td class="c">25</td><td class="num">2.333</td><td class="num">2.379</td><td class="num">2.389</td><td class="num">2.064</td><td class="num">1.364</td><td class="num">1.345</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+  <div class="sub">
+    <h3>停滞期原因</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>现象</th><th>涉及代</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>worker 卡死</td><td class="c">5–10, 12, 19</td><td><code>_EngineWedge: cand worker: no 'done' within 180s</code>。gen 5–10 连续 6 代没有产出。</td></tr>
+        <tr><td>质量预算耗尽</td><td class="c">15, 20, 22, 24, 30 等</td><td>gen 1 加 gen 3 把 hf_energy / audio_energy 推到边界。多次失败都是 <code>hf_energy_floor≈3.105</code>，限值 3.1，说明父代本身就贴着门限。</td></tr>
+        <tr><td>分数落在噪声内</td><td class="c">13–29</td><td>有分数的非冠军候选比父代低 0.1%～1.6%。gen 25 的 +1.2% 也在噪声范围内。</td></tr>
+        <tr><td>driver 空转</td><td class="c">31–33</td><td>evals 停在 161，wall time 不再增加，没有候选被评估，建议查 log。</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">03</span>15 项改动明细</h2>
+  <p class="lede">4 个冠军以外没有任何候选的总分超过父代，所以"小进步"都打包在冠军 commit 内部。没有做消融，贡献只能按 commit 整体给出。</p>
+  <div class="tbl"><table>
+    <thead><tr><th>#</th><th>代</th><th>改动</th><th>作用</th><th>所在 commit 的贡献</th></tr></thead>
+    <tbody>
+      <tr><td class="c">1</td><td class="c">1</td><td><b>跨步深层残差复用</b>：只跑第 0 个 block，按调制输入的累计 L1 变化决定是否跳过后 51 个 block</td><td>少算 DiT 步</td><td rowspan="3">长调度约 +100%，短调度 +1%</td></tr>
+      <tr><td class="c">2</td><td class="c">1</td><td>护栏：开头 12%、最后 6% 的步完整计算；最多连续复用 8 步；至少计算 30%；阈值随 sigma 收紧</td><td>守住质量门</td></tr>
+      <tr><td class="c">3</td><td class="c">1</td><td>总步数少于 20 的请求整体关闭缓存</td><td>6/8 步场景不受影响</td></tr>
+      <tr><td class="c">4</td><td class="c">3</td><td><b>qkv/out/fc1/fc2 改 FP8</b>：权重按通道、激活按 token 量化，调用 vLLM 的 <code>cutlass_scaled_mm</code></td><td>主干 GEMM 吞吐翻倍</td><td rowspan="3">长调度 +5～8%，短调度 +11%</td></tr>
+      <tr><td class="c">5</td><td class="c">3</td><td>精度按步数分段：开头 35%、最后 10% 的步仍用 bf16</td><td>守住 audio 能量指标</td></tr>
+      <tr><td class="c">6</td><td class="c">3</td><td>量化 buffer 复用，任何异常时退回 bf16</td><td>工程细节</td></tr>
+      <tr><td class="c">7</td><td class="c">11</td><td><b>VAE 批量解码</b>：同形状 clip 的空间 tile 叠成一个 batch，一次 forward（最多 24 个 tile）</td><td>减少 launch，提高利用率</td><td rowspan="5">长调度 +6～13%，短调度 +17～19%</td></tr>
+      <tr><td class="c">8</td><td class="c">11</td><td><code>post_quant_conv</code> 改为 channels_last_3d 上的通道 GEMM</td><td>布局优化</td></tr>
+      <tr><td class="c">9</td><td class="c">11</td><td>解码区间固定 cuDNN：<code>benchmark=False, deterministic=True</code></td><td>去掉自动调优，保证可复现</td></tr>
+      <tr><td class="c">10</td><td class="c">11</td><td>VAE 内部 SDPA 走 cuDNN 后端（<code>MINIMAX_H3_TORCH_SDPA_BACKEND=cudnn</code>）</td><td>换 attention kernel</td></tr>
+      <tr><td class="c">11</td><td class="c">11</td><td>时间 chunk 提前释放对整段 clip 的引用</td><td>降低显存峰值</td></tr>
+      <tr><td class="c">12</td><td class="c">25</td><td><b>音频 VAE 放到独立线程和 stream 上解码</b>，与视频 VAE 并行</td><td>尾部重叠</td><td rowspan="4">长调度 0～1%，短调度 +2.5～3%</td></tr>
+      <tr><td class="c">13</td><td class="c">25</td><td>视频解码直接写 (B,T,H,W,C) uint8，省掉整段 permute 加 contiguous</td><td>少一次全量拷贝</td></tr>
+      <tr><td class="c">14</td><td class="c">25</td><td>显存空闲超过 24 GiB 时跳过 stage 边界的 <code>empty_cache</code></td><td>避免后续重新 cudaMalloc</td></tr>
+      <tr><td class="c">15</td><td class="c">25</td><td>裁剪逻辑适配 NHWC 布局</td><td>配套改动</td></tr>
+    </tbody>
+  </table></div>
+  <div class="note warn"><p>gen 11 的计划标题写的是 "channels_last_3d + pin cudnn"，实际落地的主体是第 7 项的批量 tile 解码，计划与实现不一致。</p></div>
+</section>
+
+<section>
+  <h2><span class="n">04</span>审计：能否靠 vLLM-Omni 参数直接做到</h2>
+  <div class="legend"><span class="chip y">可以</span><span>有现成参数或环境变量</span><span class="chip p">部分</span><span>有开关，但实现或粒度不同</span><span class="chip x">不行</span><span>必须改代码</span></div>
+  <div class="tbl"><table>
+    <thead><tr><th>#</th><th>改动</th><th>判定</th><th>依据</th></tr></thead>
+    <tbody>
+      <tr><td class="c">1</td><td>跨步残差复用</td><td><span class="chip y">主体可以</span></td><td>上游有 <code>cache_backend="cache_dit"</code>，H3 显式适配（<code>_cache_dit_adapter_config</code>、<code>MiniMaxH3QualityPolicy</code>）。gen 1 等同于 Fn=1、Bn=0 的 DBCache。上游另有带 H3 FL2VA 校准系数的 <code>tea_cache</code>。</td></tr>
+      <tr><td class="c">2</td><td>预热、连续复用上限、计算下限</td><td><span class="chip p">大部分可以</span></td><td><code>max_warmup_steps</code>、<code>max_continuous_cached_steps</code>、<code>residual_diff_threshold</code>、<code>max_cached_steps</code>；30% 下限可以用 <code>scm_steps_mask_policy</code> 近似。尾部强制计算和阈值随 sigma 变化需要改代码。</td></tr>
+      <tr><td class="c">3</td><td>少于 20 步时关闭</td><td><span class="chip x">不行</span></td><td>服务端 cache_backend 对所有请求生效。按请求关闭要客户端传 <code>quality="lossless"</code>，grader 的请求里没有这个字段。</td></tr>
+      <tr><td class="c">4</td><td>FP8 投影</td><td><span class="chip p">能开，实现不同</span></td><td><code>quantization_config="fp8"</code> 恰好量化这四个投影（H3 里只有它们接收 <code>quant_config</code>，timestep 层和 final 层写死 None）。vLLM 在线 FP8 默认权重是 per-tensor 粒度。</td></tr>
+      <tr><td class="c">5</td><td>FP8 按步数分段</td><td><span class="chip x">不行</span></td><td>没有对应参数。agent 实测全程 FP8 时 audio 指标 0.477，门限 0.50，所以只开参数大概率过不了质量门。</td></tr>
+      <tr><td class="c">6</td><td>量化 buffer 复用</td><td><span class="chip x">不行</span></td><td>属于 #4 的自定义实现内部。</td></tr>
+      <tr><td class="c">7</td><td>VAE 批量解码</td><td><span class="chip x">不行</span></td><td>需要改代码。</td></tr>
+      <tr><td class="c">8</td><td>channels_last</td><td><span class="chip x">不行</span></td><td><code>vae_fast_path="channels_last"</code> 存在，但只对 Wan VAE 生效（<code>_apply_wan_vae_fastpath_if_enabled</code>），H3 VAE 用不上。</td></tr>
+      <tr><td class="c">9</td><td>cuDNN 确定性</td><td><span class="chip p">半可以</span></td><td>两个 torch 全局开关，不是 Omni 参数，一行代码即可。</td></tr>
+      <tr><td class="c">10</td><td>VAE 用 cuDNN SDPA</td><td><span class="chip y">可以（环境变量）</span></td><td>checkpoint 的 <code>video_vae/flash.py:32</code> 本来就读取 <code>MINIMAX_H3_TORCH_SDPA_BACKEND</code>。</td></tr>
+      <tr><td class="c">11</td><td>提前释放引用</td><td><span class="chip x">不行</span></td><td>代码改动。</td></tr>
+      <tr><td class="c">12</td><td>音视频 VAE 并行</td><td><span class="chip x">不行</span></td><td>pipeline 层代码改动。</td></tr>
+      <tr><td class="c">13</td><td>NHWC 直接写回</td><td><span class="chip x">不行</span></td><td>代码改动。</td></tr>
+      <tr><td class="c">14</td><td>跳过 empty_cache</td><td><span class="chip x">不行</span></td><td>代码改动。</td></tr>
+      <tr><td class="c">15</td><td>NHWC 裁剪</td><td><span class="chip x">不行</span></td><td>配套代码改动。</td></tr>
+    </tbody>
+  </table></div>
+  <div class="note">
+    <h3>harness 层面的约束</h3>
+    <p>grader 的 <code>_worker.py:246</code> 把 engine 写死成 <code>Omni(model=..., enforce_eager=True)</code>，candidate 只能通过 overlay 改代码，没有改参数的途径，所以 agent 手写 cache-dit 是被逼的。其实一行 overlay 改 <code>quality_policy</code> 或 od_config 就能打开上游的 cache_dit。<code>enforce_eager=True</code> 也把 torch.compile 这类开参数就有收益的方向排除在外。</p>
+  </div>
+  <div class="note warn">
+    <h3>尚未验证</h3>
+    <p>只改参数（cache_dit 或 fp8）能拿到多少加速、能否通过 gate，没有实测，上表只是代码层面的对照。overlay 每一项都带环境变量开关（<code>H3SPEC_STEP_CACHE</code>、<code>H3SPEC_FP8</code>、<code>H3SPEC_FP8_HEAD_FRACTION</code>、<code>H3SPEC_VAE_BATCH</code>、<code>H3SPEC_VAE_FAST</code>、<code>H3SPEC_TAIL_OVERLAP</code>、<code>H3SPEC_STAGE_CACHE_FREE_FLOOR_GIB</code>），GPU 空闲后可以低成本做逐项消融。</p>
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">05</span>与 TVM 的分工</h2>
+  <div class="sub">
+    <h3>TVM 的四个 LLM 痛点放到 H3 上</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>TVM 痛点</th><th>在 H3 上</th><th>原因</th></tr></thead>
+      <tbody>
+        <tr><td>Paged KV Cache 与显存复用</td><td><span class="chip p">KV 部分不成立</span></td><td>H3 没有 KV cache，也没有 token 循环。显存复用这一半仍然成立（#6、#11）。</td></tr>
+        <tr><td>访存受限算子融合</td><td><span class="chip p">部分成立</span></td><td>DiT 一次处理几万 token，主干 GEMM 是算力受限。只有 AdaLN 调制、norm、RoPE 等逐元素算子适合融合。</td></tr>
+        <tr><td>符号化动态形状</td><td><span class="chip x">基本不成立</span></td><td>序列长度在第一步前已确定，评分形状固定。管线反向操作：对已知形状特化，用 off-spec guard 保证其他形状不变慢。</td></tr>
+        <tr><td>仅权重低比特量化</td><td><span class="chip x">方向不对</span></td><td>weight-only 省的是搬权重的带宽，适合 decode。DiT 算力受限，需要 W8A8 走 FP8 tensor core，gen 3 做的正是这个。</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+  <div class="sub">
+    <h3>15 项改动按 TVM 能力归类</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>#</th><th>改动</th><th>TVM</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td class="c">4</td><td>FP8 GEMM</td><td><span class="chip y">本职</span></td><td>量化 pass，FP8 tensor-core codegen 或 BYOC 调 CUTLASS。</td></tr>
+        <tr><td class="c">6</td><td>量化 buffer 复用</td><td><span class="chip y">本职</span></td><td>Relax 静态内存规划。</td></tr>
+        <tr><td class="c">8</td><td>channels_last</td><td><span class="chip y">本职</span></td><td>ConvertLayout / 布局变换 pass。</td></tr>
+        <tr><td class="c">9</td><td>cuDNN 确定性</td><td><span class="chip y">不需要做</span></td><td>TVM 生成的 kernel 天然确定，不依赖 cuDNN 自动调优。</td></tr>
+        <tr><td class="c">10</td><td>SDPA 换后端</td><td><span class="chip y">本职</span></td><td>算子调度、kernel 选择、autotune。</td></tr>
+        <tr><td class="c">11</td><td>提前释放引用</td><td><span class="chip y">本职</span></td><td>活跃性分析加原地复用。</td></tr>
+        <tr><td class="c">13</td><td>NHWC 直接写回</td><td><span class="chip y">本职</span></td><td>把 transpose 融合进生产者，前提是解码与后处理在同一张图里。</td></tr>
+        <tr><td class="c">14</td><td>跳过 empty_cache</td><td><span class="chip y">不需要做</span></td><td>TVM 静态分配显存，没有 PyTorch caching allocator 的问题。</td></tr>
+        <tr><td class="c">7</td><td>VAE 跨 clip batching</td><td><span class="chip p">需整图导入</span></td><td>循环和 tiling 在 Python 宿主代码里，要先把整个 tiled decode 导入成 Relax 图。</td></tr>
+        <tr><td class="c">12</td><td>音视频 VAE 多 stream 并行</td><td><span class="chip p">需整图导入</span></td><td>两个独立模型之间的算子间并行。Relax 基本单 stream 执行，跨组件调度属于运行时层。</td></tr>
+        <tr><td class="c">1–3</td><td>跨步残差复用及护栏</td><td><span class="chip x">做不了</span></td><td>改变计算结果，编译器必须保持语义等价；依赖跨多次前向的状态，超出单次图编译范围。</td></tr>
+        <tr><td class="c">5</td><td>FP8 按步数分段</td><td><span class="chip x">做不了</span></td><td>需要知道当前去噪步，以及哪段对 audio 指标敏感，只能靠质量门实测。</td></tr>
+        <tr><td class="c">—</td><td>skip-softmax、减 token、改 sampler、少算步</td><td><span class="chip x">做不了</span></td><td>都是近似计算，只在质量预算允许时合法。</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+  <div class="sub">
+    <h3>特化管线做的、TVM 本来就不做的事</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>能力</th><th>特化管线</th><th>TVM</th></tr></thead>
+      <tbody>
+        <tr><td>正确性合约</td><td>输出可以变化，只要不超过 stock 在 floor_steps 时的退化程度，由 grader 的 gate 裁决</td><td>语义等价</td></tr>
+        <tr><td>近似空间</td><td>搜索并验证用哪种近似、近似到什么程度；贡献约 1.68×</td><td>按定义不使用</td></tr>
+        <tr><td>形状策略</td><td>只对声明形状特化，off-spec 请求必须正确且不变慢</td><td>一个 kernel 覆盖所有形状</td></tr>
+        <tr><td>瓶颈分析</td><td>端到端 profile 驱动的跨组件取舍（DiT 被砍后转攻 VAE）</td><td>单算子或单图优化</td></tr>
+        <tr><td>接入方式</td><td>overlay 就地修改 vLLM-Omni Python 源码</td><td>需把 33B、多模态打包、双 VAE 的整条管线导入</td></tr>
+        <tr><td>kernel 生成</td><td>这次进化没有写过 kernel，复用 vLLM 的 CUTLASS</td><td>核心能力</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+  <div class="note">
+    <h3>两者互补</h3>
+    <p>TVM 的位置大致对应 gen 11 / gen 25 这一层无损工程，在这次进化里只贡献约 1.14×。如果给 agent 一个 TVM 或 Triton 这类 kernel 生成工具，逐元素融合（AdaLN、norm、RoPE）这条路可能被打开，但对算力受限的 DiT 来说收益上限有限。大头收益来自语义层近似，这是编译器在合约上就不允许做的。</p>
+  </div>
+  <div class="note warn">
+    <h3>对 TVM 介绍原文的两处修正</h3>
+    <ul>
+      <li>TVM/MLC 在 Apple 芯片上主要通过 Metal 走 GPU，不是针对 AMX 定制注意力流水线。</li>
+      <li>"从减少 FLOPs 转向压榨带宽"只适用于 decode。prefill 和 DiT 这类长序列稠密计算，瓶颈仍然在算力。</li>
+    </ul>
+  </div>
+</section>
+
+<footer>数据来源：<code>shared/attempts/*.json</code>、<code>progress.csv</code>、repo 中各冠军 commit 与上游 <code>/root/h3/.venv/.../vllm_omni</code> 的 diff、grader <code>_worker.py</code>。截至第 33 代。</footer>
+</div>
+</body>
+</html>

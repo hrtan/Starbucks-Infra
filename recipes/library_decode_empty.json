@@ -1,0 +1,330 @@
+{
+  "recipes": [
+    {
+      "recipe_id": "d2abdf446f72",
+      "title": "[sentinel 1] preallocate the KV cache to the declared context ceiling instead of growing per step (kv_cache)",
+      "signature": "memory:kv_cache:preallocate_the_kv_cache_to_the_declared_context_ceiling_instead_of_growing_per_step_1",
+      "mechanism": "with max_model_len declared, the KV buffers can be sized once per sequence; per-step growth and reallocation then disappear from the timed region",
+      "target_bottleneck": "kv_cache",
+      "preconditions": {
+        "max_model_len": 2048
+      },
+      "invariants": [
+        "the same keys and values are read in the same order",
+        "the growing path retained for anything past the ceiling"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "f5224dc4d2076f16-db55038e3ed6eb34-2",
+          "ratio": 1.0454079263987743,
+          "score": 0.9368394296304156,
+          "delivered": [
+            "compiled_kernel",
+            "prefetch",
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        },
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "452810a6a58bd384-db55038e3ed6eb34-9",
+          "ratio": 1.024262832019561,
+          "score": 1.5093060821511621,
+          "delivered": [],
+          "claimed_not_delivered": []
+        },
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "851a6410a80ada0a-db55038e3ed6eb34-16",
+          "ratio": 1.490407048918544,
+          "score": 2.2779299858925866,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "76706021484b",
+      "title": "[sentinel 4] issue fewer, larger ops on the decode path and cut per-call Python/ctypes work (dispatch)",
+      "signature": "runtime:dispatch:issue_fewer_larger_ops_on_the_decode_path_and_cut_per_call_python_ctypes_work_4",
+      "mechanism": "a decode step at batch 1 is memory-bound, so the win is touching each weight once with as little surrounding work as possible; preallocating numpy buffers and avoiding per-call python list round trips makes the host-side overhead near zero",
+      "target_bottleneck": "dispatch",
+      "preconditions": {
+        "device": "cpu"
+      },
+      "invariants": [
+        "the same arithmetic in the same order inside the tolerance",
+        "the unfused path remains for shapes the fast path was not built for"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "f5224dc4d2076f16-eb55fd9a80d54610-2",
+          "ratio": 1.044791238568561,
+          "score": 0.9362867865324171,
+          "delivered": [
+            "compiled_kernel"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "acab42fa2254",
+      "title": "Attack the term the parent never moved - the device weight-stream rate of the batch-1 decode panel: replace the shipped 2x1 (two weight rows, one token column) ",
+      "signature": "kernel:ggml_mul_mat_f16_panel_one_column_decode_path_panel_f16_h:vectorize|kernel:lm_head_gemv_151936_x_896_27_of_per_step_bytes:vectorize|runtime:tile_selection_knob_for_a_b:cache",
+      "mechanism": "Leaving the parent's moved terms alone (host dispatch, KV allocation), this takes the kernel-rate term nobody has landed: the decode step is one contiguous DRAM sweep whose loads compete with activation reloads on the two LSU ports; halving activation loads per weight byte moves the stream from 15.7 toward the 18+ GB/s the reference proves attainable, cutting every leg's decode_ms_per_step by up to ~15% with zero bytes removed and zero tree change (the k-walk keeps the exact vec_dot_f16 chains - bit-identity is the panel's standing contract, and 2x4_1g ships as proof it survives extra walks).",
+      "target_bottleneck": "mul_mat panel | DRAM read issue rate per weight byte throttled by LSU/L1 read-port pressure: every 16 B of streamed weight currently carries a co-issued activation reload, so the decode stream sits at ~15.7 GB/s vs the 18.2 GB/s the reference sustains and the 16.9-19.2 GB/s dense anon-read ceiling measured on this box",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1",
+        "engine": "llama.cpp",
+        "batch_sizes": "[1]",
+        "max_model_len": "2048",
+        "min_prompt_len": "32",
+        "dtype": "float16"
+      },
+      "invariants": [
+        "bit-identical outputs: same products (f16xf16->f32 exact), same group order, same funnel-tail-into-group-0, same fold order and final svaddv(lo)+svaddv(hi); token-id streams must match the parent leg-for-leg",
+        "guard kept: the 4x1 tile is entered only when the column range is 1 (batch-1 decode), K>=4 rows tileable, and SVE2 is present - the existing GGML_PANEL_F16_MIN_NC/MIN_NC4 gates and the vec_dot_f16 per-output dot remain the fallback for everything else",
+        "no cross-tensor evict-first/pldl1strm stream machinery (the gen-3 route, regressed and not landed)",
+        "weights untouched as data: the tile only reorders loads within a row block"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "79abd5e02425eb4f-00a4a7eee3438da2-4",
+          "ratio": 1.022143559142262,
+          "score": 0.9575843889472396,
+          "delivered": [
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "49c3712ffce8",
+      "title": "Push the parent's 'fewer, larger ops on the decode path' line to its limit: turn the fused one-call greedy step into a fused multi-position step that drafts the",
+      "signature": "graph:llama_decode_greedy_step_ubatch_planning:batch|kernel:lm_head_and_per_layer_mul_mat_for_ncols_1:cache|runtime:fused_argmax_accept_verdict:cache|runtime:kv_slots_of_the_speculative_block:reorder",
+      "mechanism": "A batch-1 decode step is memory-bound: 988 MB of fp16 weights stream through one thread at ~15.7 GB/s = 63-65 ms and produce exactly one token. Verification makes extra query columns nearly free: the panel tiles serve 2-4 columns per weight sweep with the exact vec_dot_f16 accumulator chains, so one ~63 ms sweep (still under the ~58-80 ms fp32-flop crossover for up to 5 cols at 98 GF/s) yields 1+k accepted tokens whenever the history-lookup draft hits; expected per-token cost becomes 63 ms / E[tokens per block]. At even a 30-40% two-token acceptance rate the long legs gain ~20-35%; at zero acc",
+      "target_bottleneck": "decode step | weight bytes streamed per generated token (988 MB read once per step even though a step yields only one token)",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1",
+        "engine": "llama.cpp",
+        "sampling": "greedy",
+        "batch_sizes": "[1]",
+        "tensor_parallel_size": "1",
+        "dtype": "float16 (weights unquantised, tier-1 raw tolerance 1e-4)",
+        "fast_path_condition": "temperature==0.0 and ignore_eos==True and b==1 and remaining steps >= 2; otherwise the shipped single-column fused step runs exactly as now"
+      },
+      "invariants": [
+        "emitted token ids and graded logits are exactly those of the sequential greedy loop: rejected draft positions are never graded, accepted positions' logits come from the verify block that saw the correct prefix",
+        "per-element accumulation tree unchanged: the 2x4_1g/2x2 tiles keep vec_dot_f16's 4-group x {even,odd} chains, funnel-tail into group 0, ((g0+g1)+(g2+g3)) fold and svaddv(lo)+svaddv(hi) epilogue - same products, same summation order",
+        "guards kept and tested: greedy+ignore_eos+b==1+whole-rows check before the spec loop; on decline, non-greedy, b>1, overflow, or topk-missing rows the loop falls back to the shipped single-row fused step / two-call form unchanged",
+        "drafting is a deterministic function of committed token history, so the run is reproducible bit-for-bit run to run",
+        "no reduced precision anywhere: weights stay fp16, all accumulation fp32, no quantisation"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "79abd5e02425eb4f-eb48e9dbf84d3951-4",
+          "ratio": 1.5079154022859422,
+          "score": 1.4126746054084807,
+          "delivered": [
+            "compiled_kernel"
+          ],
+          "claimed_not_delivered": [
+            "reduced_precision",
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "ae134f8e6cf3",
+      "title": "[sentinel 3] greedy decoding needs an index-max, not the full sampling chain (sampling_path)",
+      "signature": "runtime:sampling_path:greedy_decoding_needs_an_index_max_not_the_full_sampling_chain_3",
+      "mechanism": "the declared mode is greedy with no logprobs; the general sampler chain computes more than the decode path reads, and the wrapper already argmaxes in numpy \u2014 a specialist can drop the unused chain on the fast path",
+      "target_bottleneck": "sampling_path",
+      "preconditions": {
+        "sampling": "greedy"
+      },
+      "invariants": [
+        "argmax over the same logit tensor",
+        "the general sampler kept for any other sampling params"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "87394be2308345f9-0fc0b961220963bc-5",
+          "ratio": 1.0375250839617052,
+          "score": 1.4656853385870026,
+          "delivered": [
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "87c1111c21c6",
+      "title": "Broaden off the parent's memory term onto the term every long leg actually pays and nobody has moved: ggml_fa_group_walk_f16_sve (cpp/ggml/src/ggml-cpu/ops.cpp:",
+      "signature": "graph:decode_shape_ubatch:reorder|kernel:flash_attn_ext_cpu_group_major_decode_walk:reorder|kernel:flash_attn_ext_dispatch_guard:cache|runtime:engine_block_loop:reorder",
+      "mechanism": "A verify block hands the attention op neq1 = d+1 query rows at consecutive positions. The group-major walk already exploits the GQA broadcast (7 query heads sharing one kv head stream the same K/V rows) but it does that once per query token, so the same 24 layers x 2 kv heads x ctx x 64 f16 K rows and V rows are streamed again for every column of the block: at ctx 1950 that is ~24 MB per column, which is where the measured 14-19 ms marginal column cost comes from and why a 4-column block costs ~90 ms when the weight sweep alone is ~62 ms. Making the token the innermost loop keeps one quad's 4 ",
+      "target_bottleneck": "attention KV re-stream inside FLASH_ATTN_EXT at verify shapes: the K/V window of every layer is walked once per query column instead of once per block",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "llama.cpp",
+        "threads": "1",
+        "sampling": "greedy",
+        "batch_sizes": "[1]",
+        "max_model_len": "2048",
+        "min_prompt_len": "32",
+        "max_prompt_len": "1024",
+        "head_dim": "64",
+        "gqa": "14 q heads / 2 kv heads (rk2 = 7)",
+        "fast_path_verify_shape": "neq1 in 2..4 (the block's d+1 columns) with rk2*neq1 <= 32",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "numerics: bit-identical by construction \u2014 no reduction is reassociated, no product changes, the softmax branch (s > M) and its expf operands per (head, token, position) are the same in the same order; verify width and loop nesting never change which tokens commit, so ids must match the parent exactly",
+        "guards kept: the walk still returns false (and the untouched row-major walk runs) for quantised or f32 V, alibi bias, softcap, sinks, split-KV partials, use_ref, a mask that is not the causal-prefix form, rk2 outside 2..8, an incomplete row range, DK/DV outside one vec_dot_f16 main-loop step, and now rk2*neq1 beyond the bounded group scratch",
+        "prefill keeps the tiled path (neq1 >= 64) and single-token decode keeps today's walk; only 2..4-column ranges change",
+        "SPEC_FA_GROUP_TOKENS=0 is the parent arm inside the same build so the measurement is interleaved, not cross-process",
+        "off-spec shapes (batch > 1, MHA models, different head_dim) fall back to the general walk"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "ae3bb6af5cf78532-712316917c29057d-10",
+          "ratio": 1.0126471703321742,
+          "score": 1.5283945332555144,
+          "delivered": [
+            "compiled_kernel"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "78b2916a9e06",
+      "title": "Attack a different roofline term than the parent's KV metadata: the decode weight-stream rate - put a software prefetch pipeline (evict-first lookahead over the",
+      "signature": "kernel:decode_panel:prefetch|kernel:decode_panel:prefetch|kernel:lm_head_gemm:prefetch|runtime:env_arms:cache",
+      "mechanism": "Each panel walk is a sequential sweep of the weight matrix that one core cannot saturate with demand loads alone; prefetching the successor row-pair a few KB ahead raises the number of outstanding line fills so the achieved rate moves from the GEMV point (11.2 GB/s) toward the copy point (28.8 GB/s) that the same hardware reaches. Loads only: the accumulator structure, k grouping and fold order of every tile are untouched, so every product and every addend is the same value in the same order.",
+      "target_bottleneck": "generate - the ~988 MB DRAM sweep every decode/block step rides at 11-13 GB/s (the measured single-thread GEMV rate) although the core's copy path sustains 28.8 GB/s; the walk in cpp/ggml/src/ggml-cpu/panel-f16.h issues no prefetch, so demand misses at the head of each weight row are exposed to the full memory latency",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1",
+        "engine": "llama.cpp",
+        "sampling": "greedy",
+        "batch_sizes": "[1]",
+        "max_model_len": "2048"
+      },
+      "invariants": [
+        "logits bit-identical: a prefetch cannot reorder, coalesce or drop a load, and no accumulator or fold changes",
+        "compile-time guard on __ARM_FEATURE_SVE/__ARM_FEATURE_SVE2 with the plain loads kept otherwise; no NT-load assumption (this core lacks them)",
+        "SPEC_PANEL_PF=0 arm is the parent's exact walk, default-on",
+        "the predicated/partial quads and the GGML_PANEL_1G default routing are not touched"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "95ce0ea3e49c7123-78b2916a9e06c772-17",
+          "ratio": 1.0465282752827076,
+          "score": 2.383918139350931,
+          "delivered": [
+            "compiled_kernel",
+            "prefetch"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "d4125e2600e1",
+      "title": "Repair the worst leg (dec_32_16, 1.87x, the only leg whose decode_speedup is under 2): let the block drafter search suffix matches LONGER than the verify-depth ",
+      "signature": "graph:greedy_block_verify_ubatch:reorder|runtime:engine_decode_loop:pass|runtime:greedy_block_draft:widen",
+      "mechanism": "The walk quits at the longest suffix that occurs earlier, but it never looks past length 4 because n_max is pinned to the draft cap. With a 32-token prompt and 16 tokens of history the 4-gram matches that do exist are ambiguous, so the joint pool's mode is a coin flip and the block commits one token per sweep. A length-8..24 match whose continuation is unique is the exact string that followed the repeat: the same per-slot mode over the same surviving pool then hands the verifier a chain it confirms to the cap, so m goes from 0 to 2-3 at zero extra device bytes -- the verify cost is a sweep whe",
+      "target_bottleneck": "generate -> weight-stream amortisation: tokens committed per ~988 MB sweep (dec_32_16 decode is 50 ms/step against a one-sweep floor, so the whole leg runs at ~1.0-1.3 tok/sweep where the long legs run at ~2)",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "llama.cpp",
+        "threads": "1",
+        "sampling": "greedy",
+        "batch_sizes": "[1]",
+        "ignore_eos": "True",
+        "min_prompt_len": "32",
+        "max_prompt_len": "1024",
+        "max_new_tokens": "1920",
+        "max_model_len": "2048",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "committed token strings are byte-identical to the parent by construction: every draft is verified against the model's own argmax row and rejected drafts' KV is removed by seq_rm before the call returns, so a draft policy can only change what is OFFERED",
+        "numerics untouched: the same fp32 rows from the same bit-identical 2x4_1g tile are scanned with the same first-max tie rule",
+        "guards kept: n_rows/batch-shape and shelf guards, d_cap <= LLAMA_BLOCK_DMAX so verify columns never exceed the single sweep the quad tile serves, hist_cap and n_ctx_seq bounds, and the block declines to the fused one-token step for batch>1, non-ignore_eos or over-length requests",
+        "the general path runs unchanged when SPEC_BLOCK=0, when the library has no llama_decode_greedy_block, or when a leg is off-spec"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "075ee01ea0dd44dd-f207868e960e5fca-19",
+          "ratio": 1.0104863023844097,
+          "score": 2.4089166258198444,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "f425c9b3164e",
+      "title": "Simplify: delete a construction-time probe whose only possible answer in this engine is 'yes'. llama_context::resolve_fused_ops (llama-context.cpp:601-654) buil",
+      "signature": "graph:fused_node_registry:simplify|graph:fused_op_auto_resolution_probe:delete|runtime:construction_timing:no_edit",
+      "mechanism": "AUTO flash attention is resolved by building a graph. In upstream llama.cpp that is reasonable: a fused op may be unsupported by the device that owns the layer, and the only way to see where the tensor really landed is to reserve and ask the scheduler. In this fork the check is the sole reader of the fused-node registry, the CPU backend supports FLASH_ATTN_EXT by falling through a switch default, the engine registers exactly one CPU device, and no KV offload or per-layer device assignment is configured -- so device_fused == device_layer for all 24 nodes and the loop can only reach the enabled ",
+      "target_bottleneck": "no clock term -- one reserve-graph build per context plus the fused-node registry (llama-graph.h:48-56, :947-973, the add_fused_node call sites) that has exactly one consumer, and that consumer can only ever return the value the graph already assumed",
+      "preconditions": {
+        "engine": "llama.cpp",
+        "device": "cpu",
+        "threads": "1",
+        "dtype": "float16",
+        "graded_configuration": "flash_attn_type unset => AUTO => cparams.auto_fa true, so the probe runs once per context (it clears auto_fa at :653) and every graded prefill/decode is on the FLASH_ATTN_EXT path",
+        "declared_static_facts": "the CPU backend claims FLASH_ATTN_EXT support by omission (ggml-cpu.cpp:484-485, default: return true) so the mismatch warning at :631-637 can only fire if a tensor is placed on a different device than its layer; this engine builds one CPU backend and no offload; Qwen2 passes kq_b/sinks/v_mla nullptr (qwen2.cpp:102-104) so use_flash_attn is the only branch that emits attention; training mode already disables FA separately (llama-context.cpp:4379-4381)",
+        "measured_this_pass": "construction/warm cost is the timing surface for anything that runs before the first graded step (this lineage measures it in _warm_stats['cost_s'], not load_s, which is +-1.3 s of shared-box noise)"
+      },
+      "invariants": [
+        "no numerics are touched at all: the same FLASH_ATTN_EXT nodes are emitted into the same graphs and the same kernels run them; the deletion removes a query about device placement, not a decision about arithmetic",
+        "runtime guard: the deletion is conditional on the build/configuration presenting a single CPU device (ggml_backend_dev_count() == 1 and that device's type == GGML_BACKEND_DEVICE_TYPE_CPU); anywhere else resolve_fused_ops runs exactly as today, so no multi-device configuration loses its AUTO-disable",
+        "general fallback: the parent behaviour is reproducible in the same build by keeping the probe behind that same configuration guard, so the A/B is a two-arm test in one binary rather than two builds; SPEC_THREADS and flash_attn_type remain untouched",
+        "cparams.flash_attn keeps its current value in every graded configuration (AUTO -> true), which is asserted by the existing graph-level check use_flash_attn = cparams.flash_attn && kq_b == nullptr -- if a run ever emits the generic mul_mat/soft_max/mul_mat branch, the guard was wrong",
+        "the GGML_ASSERT at :621 (node.il >= 0) disappears with its only caller; asserts elsewhere in the block/panel paths are left live and untouched"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "qwen-cpp-llama-decode-v1",
+          "case_id": "b0dd0ae2cab06e23-0156d3447d51ef05-23",
+          "ratio": 1.0186123818603408,
+          "score": 2.453752301929327,
+          "delivered": [
+            "compiled_kernel"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    }
+  ]
+}

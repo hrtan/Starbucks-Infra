@@ -1,0 +1,334 @@
+{
+  "recipes": [
+    {
+      "recipe_id": "8316b54fab5e",
+      "title": "Make the sampling loop honor ignore_eos=False by checking the greedy argmax token against the eos id every step before scheduling the next one, guarded on the l",
+      "signature": "runtime:sampler:guard|scheduler:generate:reorder",
+      "mechanism": "the scored scenarios set ignore_eos True, so a specialised loop that never checks eos silently diverges on off_eos (batch 2, prompt 32-64); the check is one integer compare after the argmax and costs nothing measurable",
+      "target_bottleneck": "off-spec correctness on off_eos (early-stop semantics)",
+      "preconditions": {
+        "batch_sizes": "[1, 4]",
+        "sampling": "greedy",
+        "ignore_eos": "True",
+        "offspec_guard": "eos_check"
+      },
+      "invariants": [
+        "guard kept: the eos check reads the sampling config per request, not a cached flag; ignore_eos=True skips only the stop decision, never the token selection",
+        "batch-2 stopping must stop exactly when the reference stops, per sequence",
+        "greedy argmax unchanged; only control flow after it changes"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "35159af3cb6cfd6b-8316b54fab5e6a83-0",
+          "ratio": 1.0202691967097282,
+          "score": 1.0148577306232403,
+          "delivered": [
+            "compiled_kernel"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2c74615e7dc1",
+      "title": "[sentinel 5] repack the decode weights at load time into the order the hot path reads them (weight_layout)",
+      "signature": "memory:weight_layout:repack_the_decode_weights_at_load_time_into_the_order_the_hot_path_reads_them_5",
+      "mechanism": "engine construction is untimed and the GGUF never changes after load; any rearrangement the matvec prefers (row-major, blocked, swizzled) is free and moves bytes without touching arithmetic",
+      "target_bottleneck": "weight_layout",
+      "preconditions": {
+        "dtype": "float16",
+        "architecture": "Qwen2ForCausalLM"
+      },
+      "invariants": [
+        "bitwise-identical outputs",
+        "stock layout retained for any shape the repack does not cover"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "670b56e142b0cc92-612a4eef0be52034-1",
+          "ratio": 1.0664632192777896,
+          "score": 1.0823084425094127,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "010be9453200",
+      "title": "Delete the leftover layout-tuning scaffolding from the parent's repack change \u2014 unused panel-geometry variants, dead config knobs and the per-matrix layout disp",
+      "signature": "memory:weight_repack_implementation:prune",
+      "mechanism": "Every tuning sweep and sentinel experiment that lands leaves its unselected variants compiled in; after the parent's win only one layout is ever chosen, so the alternatives are pure guard surface and code the off-spec grader exercises without benefit \u2014 deleting them shrinks the fast-path precondition set (less to fall back from, fewer untested branches) at zero runtime cost.",
+      "target_bottleneck": "decode weight-layout code complexity (dead repack variants)",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B",
+        "dtype": "float16",
+        "batch_sizes": "[1, 4]",
+        "sampling": "greedy"
+      },
+      "invariants": [
+        "the retained layout produces byte-identical repacked weights to the incumbent (same deterministic transform), so decode numerics are unchanged by construction",
+        "the shape/dtype guard to the original GGUF layout is kept \u2014 it is what makes off-spec shapes correct and is explicitly not the pruning target",
+        "load_s should not rise; if pruning forces re-verification of the transform, that check is already the repair candidate's job"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "b5824d82ff90d3df-4b5166c5a9bb7855-2",
+          "ratio": 1.0152379602505266,
+          "score": 1.0988006155351806,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "7c02402afafb",
+      "title": "Simplify the sampling loop to one guarded path \u2014 the general loop with the live-config eos check \u2014 and delete the specialised never-check-eos variant the gen-1 ",
+      "signature": "runtime:sampling_loop:deduplicate",
+      "mechanism": "Specialisation accretes paths: after the eos fix there are two greedy loops differing only in one integer compare; collapsing to the always-checked loop removes a branch that nothing re-tests and a divergence risk on off_eos, while the check itself is one compare after an argmax against a 90 ms/step memory-bound step it cannot measurably affect.",
+      "target_bottleneck": "decode host-path complexity (redundant sampling special cases)",
+      "preconditions": {
+        "sampling": "greedy",
+        "temperature": "0.0",
+        "ignore_eos": "True",
+        "batch_sizes": "[1, 4]",
+        "max_new_tokens": 16
+      },
+      "invariants": [
+        "the guard is kept, not removed: the eos check still runs every step on the live sampling config, so ignore_eos=False (off_eos, batch 2) still stops at eos exactly as the reference does",
+        "single path means the fused-argmax epilogue, if landed, feeds the same checked loop \u2014 no second consumer to keep in sync",
+        "deterministic: same argmax, same compare, same stop decision run to run"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "b5824d82ff90d3df-9144a77a4d528ff9-2",
+          "ratio": 1.0371643413403642,
+          "score": 1.1225317229023903,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "4029134ae94e",
+      "title": "Branch from the gen-1 1.01x state (before any repack) and take the OS page-management route the lineage never took: madvise(MADV_SEQUENTIAL) plus posix_fadvise(",
+      "signature": "memory:weight_file_page_policy:prefetch",
+      "mechanism": "If the 1 GB of weights is mmap-backed and cold, each decode step's first touch of a layer's pages serializes minor faults and 4 KB readahead against the GEMV, capping the achieved stream well under the GEMV probe; kernel-level sequential advice issues 128 KB+ readaheads a layer ahead, overlapping DRAM latency with compute without any in-loop instruction changes \u2014 a route the lineage left untested while it pursued in-process prefetch.",
+      "target_bottleneck": "decode weight streaming \u2014 page-fault and readahead serialization on the mmap'd weights",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B",
+        "params": "494M f16 ~988MB",
+        "engine": "llama.cpp mmap",
+        "threads": "1",
+        "batch_sizes": "[1, 4]",
+        "sampling": "greedy"
+      },
+      "invariants": [
+        "page policy changes no bytes and no arithmetic \u2014 weights are read exactly as the file holds them, results bit-identical",
+        "guard: advise calls only on the weight mapping, best-effort (return values ignored), so filesystems without the support are a silent no-op, not a failure",
+        "deterministic: readahead placement does not alter access order or values"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "b5824d82ff90d3df-ca79c2b0e333eab0-2",
+          "ratio": 1.120860918267651,
+          "score": 1.2131172347199315,
+          "delivered": [
+            "reduced_precision",
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "85ee5bebfcc3",
+      "title": "Choose the CPU attention backend (flash vs KV-computed path) at untimed load by a one-shot probe, since a different attention backend is explicitly contract-all",
+      "signature": "kernel:attention_prefill_and_decode:reorder",
+      "mechanism": "the two backends trade KV-materialisation cost against online softmax work; picking by measurement at load (untimed) installs the faster one for the run's shapes without hand-tuning, and the choice is a pure algorithm swap the contract permits.",
+      "target_bottleneck": "prefill attention \u2014 backend choice never measured on this host",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "llama.cpp",
+        "batch_sizes": "[1, 4]",
+        "max_prompt_len": "288",
+        "kv_heads": "2, head_dim 64"
+      },
+      "invariants": [
+        "guard: probe failure or off-spec shapes fall back to the engine default backend",
+        "backend numerics must still pass the 1e-4 raw-tolerance gate on all off-spec legs before selection is kept \u2014 otherwise default is kept"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "f51f3aeaf6206849-9edf4e28604bfc4b-3",
+          "ratio": 1.1430058542550416,
+          "score": 1.386600101182569,
+          "delivered": [
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ab13620f890d",
+      "title": "[sentinel 0] reserve the compute graph once and reuse it across decode calls (decode_graph)",
+      "signature": "graph:decode_graph:reserve_the_compute_graph_once_and_reuse_it_across_decode_calls_0",
+      "mechanism": "llama_decode runs the graph-reservation and buffer-splitting machinery on every call even when the batch shape did not change; under a fixed batch and context the reservations can be made once at construction (untimed) and the steady-state call can skip re-reserving and re-splitting",
+      "target_bottleneck": "decode_graph",
+      "preconditions": {
+        "batch_sizes": "[1, 4]",
+        "device": "cpu"
+      },
+      "invariants": [
+        "the same ops run with the same shapes and produce the same logits",
+        "the general path still runs for any shape outside the declared facts"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "f51f3aeaf6206849-2c3dc3bdeb63aed4-3",
+          "ratio": 1.1315221277863625,
+          "score": 1.3726689946846051,
+          "delivered": [
+            "simd"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "0190816f1eb9",
+      "title": "Repair off_batch8 (1.274x) with an LRU cache of reserved decode graphs and plans keyed on the encountered (batch, KV-length bucket), so batch 8 gets the reserve",
+      "signature": "graph:graph_plan_reservation:cache",
+      "mechanism": "the incumbent reserves for the declared batch shape; every other shape either rebuilds reservations per call or skips the fast path, which is why off_batch8 lags off_long; a keyed cache makes the first call the only expensive one and the reservation itself is pure scheduling with no numeric content.",
+      "target_bottleneck": "off_batch8 decode path \u2014 off-spec shapes rebuild graph reservations every call",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "llama.cpp",
+        "max_model_len": "2048",
+        "fast_path_shapes": "any (M, kv bucket), LRU-bounded"
+      },
+      "invariants": [
+        "key mismatch or cache eviction \u2192 general per-call path (the guard is kept, just made rare)",
+        "reservation is scheduling only \u2014 no arithmetic change, artifacts identical",
+        "cache bound prevents unbounded growth under adversarial shape churn"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "e4ae403721f365be-16a8a7360d0461be-5",
+          "ratio": 1.0234549388875955,
+          "score": 1.4186033595808374,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "7d658709dd72",
+      "title": "Extend the proven untimed load-time probe from the attention backend to the f16 vec_dot/mul_mat kernel family, timing each candidate kernel on the exact decode ",
+      "signature": "kernel:mul_mat_microkernel:reorder|runtime:vec_dot_kernel_selection:cache",
+      "mechanism": "llama.cpp selects its f16 dot kernel by build flags rather than measured shape; SVE-vs-scalar and unroll variants differ several-fold on GEMV-shaped work; a load-time probe (the same untimed pattern that won 1.14x on attention) installs the fastest kernel per (M,N,K) bucket, changing only how the same f16-operand, fp32-accumulated dots execute.",
+      "target_bottleneck": "decode kernel dispatch \u2014 b1 weight stream at 4 GB/s and b4 at 1 GB/s of the 11 GB/s GEMV ceiling",
+      "preconditions": {
+        "device": "cpu",
+        "engine": "llama.cpp",
+        "dtype": "float16",
+        "batch_sizes": "[1, 4]",
+        "threads": "1"
+      },
+      "invariants": [
+        "candidate kernels restricted to fp32 accumulation with a fixed sequential-K order, so no reassociation beyond the contract's allowance",
+        "load-time numeric spot-check of each candidate against the reference kernel within 0.0001 relative before installing",
+        "runtime guard: shapes or CPU features not matching the probed set fall back to default dispatch"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "e4ae403721f365be-f302c3f0c7c8d33f-5",
+          "ratio": 1.0312767248707324,
+          "score": 1.4294450795745486,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "fddac45cae49",
+      "title": "MADV_HUGEPAGE a 2 MB-aligned remap of the load-time repacked weight arena, not just the mmap'd GGUF and KV cache - the champion's hot path reads the repacked co",
+      "signature": "memory:repacked_weight_arena:cache",
+      "mechanism": "the earlier hugepage win advised the original GGUF mapping and the KV cache, but the repack moved the hot reads into a malloc'd arena backed by 64 KB base pages; the per-step ~494 MB walk now takes TLB refills inside the bandwidth-saturated GEMV, and hugepage backing removes them the same way it did for the mmap'd regions",
+      "target_bottleneck": "TLB pressure on the repacked weight stream (memory term, distinct from kernel dispatch)",
+      "preconditions": {
+        "device": "cpu",
+        "threads": "1",
+        "engine": "llama.cpp",
+        "dtype": "float16",
+        "max_model_len": "2048",
+        "batch_sizes": "[1, 4]"
+      },
+      "invariants": [
+        "page-size change only - every byte and its address order unchanged, arithmetic untouched",
+        "untimed load-side remap; guard falls back to base pages on failure",
+        "reproducible run to run"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "53494f776db6d6a7-7a87d6c1da132dbb-6",
+          "ratio": 1.0106128414876445,
+          "score": 1.4446155536193666,
+          "delivered": [
+            "prefetch"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "9dd73e94b734",
+      "title": "Decide the weight layout once at untimed load (guard: dtype f16 and supported matmul shapes) and delete the per-call original-vs-repacked dispatch branch in the",
+      "signature": "runtime:matmul_layout_dispatch:reorder",
+      "mechanism": "after the repack landed, the per-call branch re-tests a condition that cannot change mid-run since the GGUF is immutable after load; one decision point removes a branch from every matmul call of every step and removes the divergence risk of the two paths disagreeing on an off-spec shape",
+      "target_bottleneck": "per-call layout dispatch branch in the hottest matmul path (accreted special case)",
+      "preconditions": {
+        "engine": "llama.cpp",
+        "device": "cpu",
+        "dtype": "float16",
+        "batch_sizes": "[1, 4]"
+      },
+      "invariants": [
+        "the load-time guard is kept and still protects unsupported dtypes and shapes - unsupported models fall back to the original GGUF path exactly as before",
+        "off-spec requests use the same model and shapes so they run the same decided layout",
+        "no arithmetic change - the branch never changed numerics, only which bytes were read"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ Neoverse-V2 / llama.cpp / t1",
+          "run": "cpp-llama-t1",
+          "case_id": "53494f776db6d6a7-9bde359a2ab8a973-6",
+          "ratio": 1.0103065359516505,
+          "score": 1.4441777066780936,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    }
+  ]
+}

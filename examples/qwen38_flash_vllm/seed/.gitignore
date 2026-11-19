@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+# Built kernel libraries and their fingerprints: generated, arch-specific,
+# and rebuilt from source on demand.
+q38spec/kernels/build/

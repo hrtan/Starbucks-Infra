@@ -1,0 +1,430 @@
+{
+  "device": "NVIDIA GB200",
+  "compute_capability": "10.0",
+  "disagreements": 9,
+  "facts": [
+    {
+      "claim": "cp.async.bulk global-to-shared requires the global source address and the shared destination address to be 16-byte aligned and the size to be a multiple of 16 bytes.",
+      "kind": "constraint",
+      "actionable": "Lay out float32 weight matrices so every block-transfer start offset is 16B-aligned (e.g., pad row strides to a multiple of 4 floats) and make each transfer size a multiple of 16B, otherwise the bulk path cannot be used.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.4.1 restrictions; CUDA Programming Guide v13.4 \u00a74.12 Table 21",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "The mbarrier used by cp.async.bulk must be 8-byte aligned and reside in shared memory of the executing CTA; the expected-transfer byte count is set with mbarrier.arrive.expect_tx and the barrier flips only when both all arrivals and all expected bytes complete.",
+      "kind": "mechanism",
+      "actionable": "Before issuing, one thread performs expect_tx with the exact byte count of all copies tied to that barrier; multiple concurrent copies on one barrier are summed, so a whole pipeline stage can share one mbarrier.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.4.1; CUDA Programming Guide v13.4 \u00a74.12 (barrier_arrive_tx/expect_tx)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "The CUDA C++ guide states that issuing as few bulk copies with as big a size as possible results in the best performance.",
+      "kind": "constraint",
+      "actionable": "Do not split a contiguous weight tile into many small TMA copies; tile only as finely as shared-memory staging requires (e.g., 64-128 KB per copy) and keep per-copy size large.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.12.2.1 (Using the Tensor Memory Accelerator)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "cp.async.bulk.prefetch.L2 pushes a 16B-aligned, 16B-multiple block of global memory into L2 with no completion mechanism and no destination register or shared memory.",
+      "kind": "mechanism",
+      "actionable": "For a decode pass whose next-layer weights are known ahead of time, issue prefetch.L2 for the next tiles from the current kernel to warm L2 before the consuming kernel launches; it costs no smem.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.7 (cp.async.bulk.prefetch)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "createpolicy.fractional builds a 64-bit L2 eviction policy where a fraction (0.0..1.0] of accesses get the primary priority (e.g., evict_last) and the rest get a secondary priority (default evict_unchanged); createpolicy.range applies priorities to a primary range plus preceding/trailing secondary r",
+      "kind": "mechanism",
+      "actionable": "For streaming one-shot weight reads mark them evict_first (or evict_unchanged) via a fractional policy so they do not displace activations or reused blocks in L2; for repeatedly-read weights use evict_last.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.21 (createpolicy)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Bulk copies and non-bulk memory operations run in different memory proxies: after generic-proxy writes to shared memory and before issuing a bulk copy that reads it (and vice versa), the code must execute fence.proxy.async (fence.proxy.async.shared::cta) plus the usual thread-level sync.",
+      "kind": "pitfall",
+      "actionable": "A kernel that computes into smem then bulk-copies it out (or consumes smem filled by TMA) must place fence.proxy.async before the proxy-crossing op or the copy may see stale data; cuda::fence_proxy_async() / ptx::fence_p",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.3 async proxy; CUDA Programming Guide v13.4 \u00a74.12.2.4",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Bulk transfers should be issued by a single thread; the CUDA guide recommends electing one lane with elect.sync (cuda::elect_one / cooperative_groups::invoke_one) rather than an if(threadIdx.x==0) branch, because the compiler cannot prove only one thread executes the branch and may emit a peeling lo",
+      "kind": "pitfall",
+      "actionable": "Have the compiler emit one elected lane per CTA that issues all cp.async.bulk operations for a stage, instead of guard-divergent per-thread conditionals, to avoid accidental warp serialization around the issue path.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.12.2.1 (elect_sync recommendation in TMA example)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "cp.async.bulk.tensor (TMA) performs multi-dimensional tiled copies described by a tensor map (CUtensorMap), a 128-byte opaque object created on the host with cuTensorMapEncodeTiled and passed to the kernel as a __grid_constant__ const parameter (recommended), a __constant__ variable, or a global-mem",
+      "kind": "mechanism",
+      "actionable": "Pass tensor maps as __grid_constant__ kernel parameters so the hardware reads the descriptor directly from constant-like space with no extra fence or latency; avoid dereferencing a device pointer to a global-memory map o",
+      "source": "CUDA Programming Guide v13.4 \u00a74.12.2.2; cuda.h (CUDA 13.0) cuTensorMapEncodeTiled docs",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "cuTensorMapEncodeTiled constraints: tensor rank \u2264 5; globalAddress 16-byte aligned; globalStrides each a multiple of 16 bytes and < 2^40; boxDim per dimension non-zero and \u2264 256; boxDim[0] \u00d7 element size a multiple of 16 bytes (no interleave); elementStrides non-zero and \u2264 8; the tensorMap object ad",
+      "kind": "constraint",
+      "actionable": "Shape weight tensors so the fast-varying dimension times 4 bytes is a multiple of 16 and inner box dims stay \u2264 256; choose leading-dimension strides that are multiples of 16B, otherwise the weight tile cannot be moved by",
+      "source": "cuda.h (CUDA 13.0) cuTensorMapEncodeTiled parameter documentation",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "For cp.async.bulk.tensor, the shared-memory destination address must be 128-byte aligned, the global box address must be 16-byte aligned, and when swizzling is enabled the box's inner-dimension byte size must not exceed the swizzle span.",
+      "kind": "constraint",
+      "actionable": "Allocate the shared staging buffer for each TMA stage at a 128B boundary (dynamic smem base is already 128B-aligned; pad multi-stage offsets to 128B) and cap the inner box dimension at the swizzle width.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5 restrictions; CUDA Programming Guide v13.4 \u00a74.12 Table 23/25",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "TMA zero-fills out-of-bounds elements of a box (or NaN-fills with OOB_NAN_REQUEST_ZERO_FMA) so boundary tiles need no predication; negative coordinate values are permitted for global\u2192shared loads.",
+      "kind": "mechanism",
+      "actionable": "Let TMA handle the ragged edge of the last weight tile instead of special-casing it in the kernel; zero-fill contributes exact zeros, preserving the float32 arithmetic contract.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5.4 (OOB handling); cuda.h CU_TENSOR_MAP_FLOAT_OOB_FILL",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "cp.async.bulk with .multicast::cluster copies one global-memory block into the shared memory of every CTA named in a 16-bit ctaMask at the same CTA-relative offset, with the mbarrier completion multicast to each destination CTA.",
+      "kind": "mechanism",
+      "actionable": "When multiple CTAs of a cluster consume the same weight tile (e.g., splitting the output dimension of a GEMV across CTAs), issue one multicast copy instead of one copy per CTA to divide HBM traffic for that tile by the c",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.4 (.multicast::cluster semantics); CUDA Programming Guide v13.4 \u00a74.12.2.2",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "TMA supports shared-memory swizzle modes none, 32B, 64B, 96B, and 128B; the swizzle is applied by the copy engine during the transfer, so data lands in shared memory already permuted and no extra shuffle instructions are needed.",
+      "kind": "mechanism",
+      "actionable": "Pick the swizzle mode in cuTensorMapEncodeTiled/CUtensorMap matching the consumer's access pattern instead of adding lds/sts shuffle code after staging.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5.3 (swizzling modes); cuda.h CUtensorMapSwizzle enum",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Swizzle exists to make column-wise (stride-equal-to-row-length) reads of a row-major shared tile bank-conflict-free; without it the CUDA guide's transpose example serializes on 32-way bank conflicts.",
+      "kind": "mechanism",
+      "actionable": "If the GEMV consumer reads weight elements down a column (fixed k across rows), stage the tile with a swizzle mode so those reads hit distinct shared banks; for pure row-contiguous consumption use swizzle NONE.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.12.2.2 (shared memory swizzling / transpose example)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "In 128B swizzle mode the engine writes 16B cells so that the cell at row y, column x lands at column ((y + offset) % 8) XOR x, where offset is the swizzle base offset; the pattern repeats every 1024 bytes, and the shared destination must be 128B-aligned (global source 128B-aligned per the guide's ta",
+      "kind": "constraint",
+      "actionable": "The compiler must compute load addresses with the XOR formula ((y+off)%8)^x (or use ldmatrix/mma-friendly views) \u2014 reading with the unswizzled linear index returns wrong elements; keep each stage's smem offset aligned to",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5.3 (128B swizzle tables, base-offset formula); CUDA Programming Guide v13.4 Table 25",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Swizzle base offset is zero only when the shared destination sits at the repeating-pattern boundary (1024B for 128B mode, 512B for 64B, 256B for 32B and 96B); otherwise it is (dstMem/128) % 8 (128B), (dstMem/128) % 4 (64B), (dstMem/128) % 2 (32B and 96B).",
+      "kind": "constraint",
+      "actionable": "Either align every swizzled staging buffer to the mode's repeat boundary or fold the computed base offset into the consumer's index arithmetic; ignoring it is a correctness bug, not just a performance loss.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5.3 (swizzle base offset table)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "The 128B swizzle mode has atomicity sub-modes (16B, 32B, 32B+8B-flip, 64B, exposed as CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B, _FLIP_8B, _ATOM_64B) that keep larger contiguous chunks intact while swizzling.",
+      "kind": "mechanism",
+      "actionable": "Choose the atomicity sub-mode to match the consumer's minimum contiguous read granularity \u2014 e.g., 32B atomicity if threads read 8 consecutive floats \u2014 trading swizzle strength for simpler index math.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5.3 (sub-mode tables); cuda.h (CUDA 13.0) CUtensorMapSwizzle enum",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Thread-block clusters on GB200 are limited to 8 CTAs for the portable maximum (cudaOccupancyMaxPotentialClusterSize returns 8) and to 16 CTAs with the nonportable opt-in cudaFuncAttributeNonPortableClusterSizeAllowed (launches of 16 verified working on this device).",
+      "kind": "capacity",
+      "actionable": "Cluster sizes 2/4/8 are safe everywhere; use 16 only after setting the nonportable attribute, since code depending on it is not guaranteed portable to other devices.",
+      "source": "Measured on this GB200: compiled /tmp/clustertest.cu (CUDA 13.0, sm_100) with cluster launches 2-16",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "All CTAs of a cluster are co-resident and scheduled within one GPC, and any thread in the cluster can read and write the shared memory of any other CTA in the cluster (distributed shared memory) via cluster-relative addresses (mapa.shared::cluster / getctarank).",
+      "kind": "mechanism",
+      "actionable": "Size stages across the cluster so a weight tile multicast into a few CTAs can be consumed by all CTAs' threads through DSMEM reads, halving per-CTA staging area; the cluster-dim cost is that the whole group must be resid",
+      "source": "CUDA Programming Guide v13.4 \u00a73.2.5.1 (Thread Block Clusters); PTX ISA 9.4 (mapa)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Peer-CTA shared memory in a cluster must not be touched until the peer CTA is known to be running; the guide requires a cluster-wide barrier (cluster.sync / barrier.cluster.arrive.wait) before cross-CTA shared-memory access.",
+      "kind": "pitfall",
+      "actionable": "Emit an initial cluster.sync at kernel entry before any mapa-based DSMEM read, or DSMEM accesses may race with peer-CTA initialization.",
+      "source": "CUDA Programming Guide v13.4 \u00a73.2.5.1 (distributed shared memory usage rules)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "st.async (STAS) and red.async copy small register-resident operands directly into a remote CTA's shared memory within the cluster, and cp.async.bulk.shared::cluster moves blocks between CTA shared memories.",
+      "kind": "mechanism",
+      "actionable": "For cross-CTA reduction partials or broadcasting small operands use st.async/red.async (no global-memory round trip); the shared::cluster bulk variant is for block redistribution but needs the sm_100a/100f fast-path targ",
+      "source": "CUDA Programming Guide v13.4 \u00a74.12 (data-path table LDGSTS/TMA/STAS); PTX ISA 9.4 \u00a79.7.10.28.4",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "This GB200 reports L2 cache size 135,528,448 bytes (129.2 MiB) and a maximum persisting set-aside of 84,705,280 bytes (80.8 MiB, ~62.5% of L2) via cudaDeviceProp.",
+      "kind": "capacity",
+      "actionable": "Up to ~80 MiB of repeatedly-read data (activations, KV cache, hot weight slices across decode steps) can be pinned in L2; the rest streams through the remaining ~48 MiB.",
+      "source": "Measured on this GB200 via cudaGetDeviceProperties (CUDA 13.0)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "L2 persistence is programmed as cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, size) plus an accessPolicyWindow (base_ptr, num_bytes, hitRatio, hitProp=Persisting, missProp=Streaming) attached per stream (cudaStreamSetAttribute) or per CUDA-graph kernel node (cudaGraphKernelNodeSetAttribute); nu",
+      "kind": "mechanism",
+      "actionable": "In a decode graph replayed at ~1.2 us/kernel, attach the persisting window to the graph's weight-reading kernel nodes (set-aside = min(0.75\u00d7L2, 80.8 MiB) per the guide) so repeated small-tile reads hit L2 instead of HBM.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.14.1-4.14.4; accessPolicyMaxWindowSize measured on this GB200",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "hitRatio in the accessPolicyWindow randomly designates that fraction of accesses in the window as persisting and the rest as streaming, which the guide documents as the way to avoid thrashing when the window exceeds the set-aside or when concurrent windows compete.",
+      "kind": "mechanism",
+      "actionable": "When pinning a window larger than the 80.8 MiB set-aside, set hitRatio \u2248 set-aside/window_size rather than 1.0 so lines are not evicted in a cyclic thrash pattern.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.14.2 (hitRatio semantics and 16KB/32KB example)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Persisting L2 lines outlive their kernel until reset; resets are (1) a window with hitProp=cudaAccessPropertyNormal, (2) cudaCtxResetPersistingL2Cache(), (3) eventual automatic decay which the guide strongly discourages relying on; also MIG mode disables the set-aside entirely and under MPS the size",
+      "kind": "pitfall",
+      "actionable": "Call cudaCtxResetPersistingL2Cache() (or a Normal-property window over the same range) at the end of a decode phase, otherwise stale pinned lines silently shrink usable L2 for subsequent streaming kernels.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.14.1, \u00a74.14.5",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "GB200's unified L1/shared cache of 256 KiB per SM can be carved out in steps of 0/8/16/32/64/100/132/164/196/228 KiB via cudaFuncAttributePreferredSharedMemoryCarveout, which is a performance hint the driver may override (it rounds up to the next supported size).",
+      "kind": "mechanism",
+      "actionable": "For a decode kernel that stages big tiles in smem and does little L1-dependent global access, request the 228 KiB carveout to maximize staging capacity; a kernel relying on L1 caching of scattered reads may prefer a smal",
+      "source": "CUDA Programming Guide v13.4 \u00a73.2.2 (Configuring L1/Shared Memory Balance) and Table 32",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Shared memory has 32 banks of 4 bytes each with conflict-free broadcast, so any access pattern where the 32 lanes of a warp hit more than one distinct word in the same bank serializes.",
+      "kind": "constraint",
+      "actionable": "Verify the swizzle mode actually makes the consumer's column reads conflict-free (each lane in a different bank); a wrong swizzle choice shows up as multi-cycle smem reads that starve the FMA loop below the GEMV bandwidt",
+      "source": "CUDA Programming Guide v13.4 \u00a75.1 Table 31 (32 banks) and shared-memory bank-conflict section",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "The C++ cuda::memcpy_async uses the TMA bulk engine only when the copy is 16-byte aligned and a multiple of 16 bytes in size; otherwise it silently falls back to synchronous copies.",
+      "kind": "pitfall",
+      "actionable": "When emitting cuda::memcpy_async for staging, enforce the 16B alignment/size conditions in the layout or check the aligned-size predicate, since the fallback path forfeits all TMA benefit without any error.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.12 (Using asynchronous data copies)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "The guide's TMA pipelining pattern (multi-buffer staging with mbarrier parity phases) explicitly exists to increase bytes in flight: copies of future tiles are issued before the current tile's compute finishes, overlapping HBM latency with arithmetic.",
+      "kind": "mechanism",
+      "actionable": "Emit at least 2-4 rotating smem stages per CTA with one mbarrier each: issue stage i+k's cp.async.bulk immediately after consuming stage i begins, rather than waiting for a stage to drain before issuing the next copy.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.12.2.3 (TMA pipelining example)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "cp.async.bulk from shared to global completes through bulk async-groups (commit_group / wait_group N, where N older groups may still be pending) and the .read variant of wait_group releases shared memory as soon as the engine has read it, before the writes are globally visible.",
+      "kind": "mechanism",
+      "actionable": "For output stores, use wait_group.read N to recycle the staging buffer for the next tile as soon as the engine has sourced it, which shortens the stage-reuse critical path in a streamed decode loop.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.4.2 (completion mechanisms, wait_group semantics)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "TMA and cp.async.bulk are pure data movers \u2014 they copy bytes verbatim with no format conversion, compression, or arithmetic, so staging float32 weights through the bulk engine cannot change any computed value (arithmetic is untouched by the choice of copy engine).",
+      "kind": "constraint",
+      "actionable": "The compiler may route all weight staging through TMA/cp.async.bulk and still honor an exact-float32 contract; only reduction or format-converting ops (e.g., cp.reduce.async.bulk) would alter that guarantee.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28 (bulk copy description \u2014 pure copy semantics, no conversion)",
+      "confidence": "high",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "cp.async.bulk.tensor .tile::gather4 loads four rows of a 2D source tensor (selected by per-row indices) into contiguous destination rows in shared memory, and .scatter4 is the inverse \u2014 the hardware path for row-gathered access patterns.",
+      "kind": "mechanism",
+      "actionable": "For MoE-style or row-indirect weight access (where a gather pattern otherwise collapses to the 184 GB/s gather ceiling), encode the row indices into a gather4 tensor-map descriptor so the TMA engine performs the indirect",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5 (load modes .tile::gather4/.tile::scatter4)",
+      "confidence": "medium",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Multicast is optimized for global memory on the local device; the CUDA guide documents that multicast from non-local (NVLink peer) memory is not optimized.",
+      "kind": "constraint",
+      "actionable": "Only rely on multicast bandwidth savings for weights resident on the GB200 being launched on; for peer-device tensors stage them to local global memory first.",
+      "source": "CUDA Programming Guide v13.4 \u00a74.12.2.2 (multicast note)",
+      "confidence": "medium",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Tensor maps can be modified on the device with tensormap.replace (which patches one field, including global_address, boxDim, and swizzle_mode with values 0=none, 1=32B, 2=64B, 3=128B, 4=96B) followed by tensormap.cp_fenceproxy before first use.",
+      "kind": "mechanism",
+      "actionable": "When a decode kernel must switch weight descriptors per layer without host round-trips, patch the existing __grid_constant__ map's globalAddress/boxDim on device with tensormap.replace + cp_fenceproxy rather than re-laun",
+      "source": "PTX ISA 9.4 \u00a79.7.10.29 (tensormap.replace) and completion-mechanism section",
+      "confidence": "medium",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "PTX ISA 9.4 defines a 96-byte swizzle mode (16B atomicity only, adjacent-pair swap pattern, base offset (dstMem/128)%2, 256B repeat), but the CUDA 13.0 cuTensorMapEncodeTiled CUtensorMapSwizzle enum contains no 96B value \u2014 I could not find a host-side way to select it on GB200.",
+      "kind": "pitfall",
+      "actionable": "If 96B swizzle (for box inner dimensions of 33-96B, e.g., odd row multiples of 16B) is needed, it appears reachable only via device-side tensormap.replace with swizzle_mode=4; otherwise stick to 32/64/128B modes from the",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5.3; grep of /usr/local/cuda-13.0/include/cuda.h (no CU_TENSOR_MAP_SWIZZLE_96B)",
+      "confidence": "medium",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "cuTensorMapEncodeTiled accepts an L2 promotion granularity (CU_TENSOR_MAP_L2_PROMOTION_NONE/L2_64B/L2_128B/L2_256B) that widens each TMA global access's L2 fetch granularity.",
+      "kind": "mechanism",
+      "actionable": "Set L2_128B or L2_256B promotion on weight tensor maps so each TMA box fetch expands to full cache-line sectors, improving L2 utilization for 16B-strided boxes.",
+      "source": "cuda.h (CUDA 13.0) CUtensorMapL2promotion enum",
+      "confidence": "medium",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "Neither the PTX ISA 9.4 nor the CUDA Programming Guide v13.4 documents a maximum number of cp.async.bulk/TMA transfers a single SM may have in flight; completion tracking (mbarrier transaction bytes and cp.async.bulk groups) is the only stated bound, so practical depth is limited by shared-memory bu",
+      "kind": "constraint",
+      "actionable": "Set pipeline depth empirically (occupancy of stages vs. smem capacity) rather than searching for a documented in-flight limit; budget roughly one mbarrier transaction counter per stage.",
+      "source": "Exhaustive search of PTX ISA 9.4 cp.async.bulk/tensor sections and CUDA Programming Guide v13.4 \u00a74.12 \u2014 no limit stated",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "GB200 presents itself as one CUDA device but physically comprises two GB100 dies joined by NV-HBI (~10 TB/s per direction); the 129.2 MiB L2 is therefore physically split across the dies and cross-die L2 coherence traverses NV-HBI, but CUDA exposes no API to control or observe which die a block or d",
+      "kind": "pitfall",
+      "actionable": "Treat measured L2 hit behavior as statistical rather than deterministic (a line may land on either die's L2 slice); do not build an L2-pinning strategy that assumes a single unified 129 MiB array, and validate persistenc",
+      "source": "Wikipedia (NVIDIA GB200/Blackwell article) \u2014 no NVIDIA documentation found; treat as low confidence",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": ""
+    },
+    {
+      "claim": "GB200 (sm_100) exposes a 1D bulk-copy engine via cp.async.bulk (PTX) that moves a contiguous block from global memory to shared memory in one instruction, asynchronously, with completion signalled through an mbarrier (complete_tx::bytes).",
+      "kind": "mechanism",
+      "actionable": "Replace per-thread ld.global/st.shared weight-staging loops with one cp.async.bulk per contiguous weight block; free the issuing threads immediately and consume the data when the mbarrier flips.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.4 (cp.async.bulk), docs.nvidia.com/cuda/parallel-thread-execution",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 100, this machine measures 152"
+    },
+    {
+      "claim": "The .L2::evict_last variant of cp.async.bulk.prefetch requires the sm_107f family and is therefore not available on GB200 (sm_100); cache-eviction control on GB200 bulk copies must instead go through the .L2::cache_hint operand with a policy built by createpolicy (sm_80+).",
+      "kind": "pitfall",
+      "actionable": "Compile prefetch-with-priority hints using createpolicy.fractional/range to build the 64-bit cache_policy and pass it to cp.async.bulk{.tensor}.L2::cache_hint; do not emit the .L2::evict_last prefetch qualifier on this d",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.7 target ISA notes; \u00a79.7.10.21 (createpolicy)",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 107, this machine measures 152"
+    },
+    {
+      "claim": "The PTX ISA states that bulk copies whose destination is shared::cluster (including multicast) are optimized for the sm_100a/sm_100f compiler targets and may have substantially reduced performance when compiled for other targets; plain compute_100 excludes architecture-specific features entirely.",
+      "kind": "pitfall",
+      "actionable": "Compile kernels that use TMA multicast or cross-CTA bulk stores with -arch=sm_100a (or compute_100f for family portability across 10.0/10.3/10.7) \u2014 targeting baseline sm_100 silently forfeits the fast path for cluster-di",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.4.1 optimization note; CUDA Programming Guide v13.4 \u00a75.1.2.3 (Feature Set Compiler Targets)",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 100, this machine measures 152"
+    },
+    {
+      "claim": "cp.async.bulk.tensor supports .cta_group::2 on sm_100a-family targets, where the mbarrier can live in the peer CTA of a 2-CTA group, letting a copy into CTA0's smem complete on CTA1's barrier.",
+      "kind": "mechanism",
+      "actionable": "In 2-CTA pairs sharing one weight tile, use cta_group::2 to signal the consuming CTA directly, saving an extra cluster barrier round-trip; requires the sm_100a target.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.5 (.cta_group::2 restrictions)",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 100, this machine measures 152"
+    },
+    {
+      "claim": "Ordinary ld/st (and thus non-TMA weight reads) accept L2 eviction-priority hints .L2::evict_first/.L2::evict_last/.L2::evict_unchanged and .L1::no_allocate (cache hint, sm_70+), usable in PTX or via the libcu++ annotated_ptr.",
+      "kind": "mechanism",
+      "actionable": "Mark one-shot streaming weight loads evict_first (or L1 no_allocate) so they do not pollute L2 that persistence windows are trying to hold.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.2 (Cache Eviction Priority Hints); CUDA Programming Guide v13.4 \u00a74.14",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 70, this machine measures 152"
+    },
+    {
+      "claim": "Shared memory per SM is 228 KiB (233,472 B measured) with at most 227 KiB (232,448 B) per block after the driver's 1 KiB per-block reservation; allocations over 48 KiB per block require dynamic shared memory and an explicit opt-in (cudaFuncSetAttribute(cudaFuncAttributeMaxDynamicSharedMemorySize)).",
+      "kind": "capacity",
+      "actionable": "Budget TMA stage buffers: with 2 pipeline stages of 100 KiB only 1 block/SM fits \u2014 the compiler should size stages so at least 2 CTAs/SM stay resident (e.g., 2\u00d764 KiB) to keep copies of the next tile in flight while one ",
+      "source": "CUDA Programming Guide v13.4 \u00a75.1 Table 31; 48 KiB rule \u00a73.2.2; values measured on this GB200",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 228, this machine measures 152"
+    },
+    {
+      "claim": "st.bulk (sm_100+) zeroes a shared-memory range in one instruction (size a multiple of 8, up to 16,777,216 bytes, initval restricted to 0) without involving the thread data path.",
+      "kind": "mechanism",
+      "actionable": "Use st.bulk to zero accumulator or staging buffers between pipeline iterations instead of a memset kernel in threads; it removes that latency from the critical decode loop.",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.6 (st.bulk restrictions, requires sm_100 or higher)",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 100, this machine measures 152"
+    },
+    {
+      "claim": "The classic per-thread async copy cp.async (LDGSTS, sm_80+) is still supported on sm_100: each thread copies 4, 8, or 16 bytes global\u2192shared with .ca/.cg cache operators and optional .L2::64B/128B/256B prefetch hints, completed via wait_group or mbarrier.",
+      "kind": "mechanism",
+      "actionable": "For small or irregular fragments that don't meet TMA's 16B alignment/size constraints, fall back to 16B cp.async per thread rather than synchronous ld/st, keeping the copy off the register file and overlapped with comput",
+      "source": "PTX ISA 9.4 \u00a79.7.10.28.1 (cp.async); CUDA Programming Guide v13.4 \u00a74.12.1",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 80, this machine measures 152"
+    },
+    {
+      "claim": "A GB200 SM hosts at most 32 resident blocks and 2048 threads (both verified by measurement/occupancy on this device), so the maximum concurrent memory-request stream per SM comes from 16 warps of up to 1024-thread blocks.",
+      "kind": "capacity",
+      "actionable": "Choose block sizes that keep \u22652 blocks resident given register/smem usage (e.g., 2\u00d71024 threads or more smaller blocks) so that while one block waits on its mbarrier, another block's TMA issues and loads keep the SM's me",
+      "source": "CUDA Programming Guide v13.4 \u00a75.1 Table 30; verified by occupancy test on this GB200 (cudaOccupancyMaxActiveBlocksPerMul",
+      "confidence": "low",
+      "provenance": "documented",
+      "cross_check": "DISAGREES \u2014 claim says 200, this machine measures 152"
+    }
+  ]
+}

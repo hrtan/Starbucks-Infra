@@ -1,0 +1,2843 @@
+{
+  "recipes": [
+    {
+      "recipe_id": "d23af1f93354",
+      "title": "Bake the static model structure into load time: precompute RoPE cos/sin for positions 0..1199, concatenate the q/k/v weights and biases into one [1152,896] proj",
+      "signature": "kernel:mlp:fuse_gemm|memory:rotary:cache|memory:weights:concat_weights",
+      "mechanism": "Fusing the projections cuts five GEMMs per layer to two, and the cached RoPE table removes about six launches per layer of cos/sin recomputation. Together that is roughly 10-12 fewer launches per layer, about 250 per step. Wider GEMMs also make better use of the 152 SMs during the B=8 decode.",
+      "target_bottleneck": "per-layer launch count in attention and mlp (projection GEMMs, rotary-embedding recomputation)",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "max_prompt_len": "256",
+        "dtype": "float32"
+      },
+      "invariants": [
+        "RoPE table is computed with the same fp32 formula and ops as the reference, so values are bit-identical",
+        "guard: positions >= 1200 fall back to on-the-fly rotary computation",
+        "the unfused weights are kept as views so the reference path still works"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200",
+          "run": "run1",
+          "case_id": "1f90aeb2351c80e4-d23af1f93354b01f-0",
+          "ratio": 1.024549967519008,
+          "score": 1.1137234510566374,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "edd6089a7de6",
+      "title": "Replace the eager attention path (mask construction, repeat_kv, matmul-softmax-matmul) with one length-aware decode attention kernel that reads the static GQA c",
+      "signature": "kernel:attention:replace_with_fused_decode|kernel:attn_mask:eliminate|memory:kv_cache:drop_repeat_kv",
+      "mechanism": "Each layer's attention currently launches about 15-20 kernels: the mask, repeat_kv expand/contiguous, two bmm calls, scaling, softmax, cat and transposes. One fused kernel per layer turns that into 24 launches per step. It also stops the 7x materialisation of K/V, so the decode-step attention traffic shrinks to the real cache size.",
+      "target_bottleneck": "attention (103 ms inclusive, the largest component span)",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "max_prompt_len": "256"
+      },
+      "invariants": [
+        "guard: the fused kernel runs only for decode with q_len==1, kv heads==2, head_dim==64 and seq_len<=384; prefill and off_long fall back to the reference eager attention",
+        "the softmax max-subtract is computed in fp32"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200",
+          "run": "run1",
+          "case_id": "1f90aeb2351c80e4-edd6089a7de6f79e-0",
+          "ratio": 1.532634568835518,
+          "score": 1.6660300769376841,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "f3451cdb56f6",
+      "title": "[sentinel 0] capture the fixed-shape decode step in a CUDA graph behind a shape guard (model_forward)",
+      "signature": "graph:model_forward:capture_the_fixed_shape_decode_step_in_a_cuda_graph_behind_a_shape_guard_0",
+      "mechanism": "remove generality overhead on the measured hot path",
+      "target_bottleneck": "model_forward",
+      "preconditions": {},
+      "invariants": [
+        "token ids identical to the reference",
+        "guarded fallback to the general path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200",
+          "run": "run1",
+          "case_id": "d0270a9fc0658d74-7de32b6fdbcbfa24-1",
+          "ratio": 3.5227846100533893,
+          "score": 5.869065114922138,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2e265ae58d07",
+      "title": "Capture the fixed-shape greedy decode step (CausalLM.forward) in a per-step CUDA graph replayed once per token, backed by a persistent KV buffer that removes th",
+      "signature": "graph:model_forward:cache|memory:kv_cache:reorder|runtime:engine_step:reorder",
+      "mechanism": "PyTorch records the identical kernel sequence the eager loop runs and replays it from a static graph, collapsing ~287 model-forward launches/token to a single graph replay (~1.2us vs 8.92us/launch) and ending the launch-bound host span; sampling/argmax remains the reference code so logits and token ids are bit-identical.",
+      "target_bottleneck": "engine_step host stall: 291 eager launches/token (~63% of wall in both b1_chat and b8_batch)",
+      "preconditions": {
+        "fast_path_batch": "[1, 8]",
+        "sampling": "greedy",
+        "decode_q_len": "1",
+        "kv_capacity": "<= max_model_len 2048",
+        "tensor_parallel_size": "1",
+        "dtype": "float32",
+        "graphed_region": "model_forward"
+      },
+      "invariants": [
+        "token ids identical to reference because the graph replays the identical kernels (no fused reduction introduced)",
+        "guard falls back to the original eager step when batch not in {1,8}, q_len!=1 (prefill), sampling not greedy, repetition_penalty!=1, or kv_len exceeds captured capacity",
+        "off_shape batch-3 and off-long prefill run on the general path and match reference"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run1",
+          "case_id": "a48527a412417fc3-2e265ae58d075cd6-1",
+          "ratio": 1.0407015407079008,
+          "score": 1.0665740073225862,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6cb9291a2fff",
+      "title": "[sentinel 1] strip the sampling machinery the declared mode never reaches (sampling_path)",
+      "signature": "runtime:sampling_path:strip_the_sampling_machinery_the_declared_mode_never_reaches_1",
+      "mechanism": "the sampler builds and applies penalty/top-k/top-p/logprob state per request; greedy with no logprobs needs an argmax and nothing else",
+      "target_bottleneck": "sampling_path",
+      "preconditions": {
+        "sampling": "greedy"
+      },
+      "invariants": [
+        "argmax over the same logits tensor, unchanged arithmetic",
+        "general sampler used for any other sampling params"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run1",
+          "case_id": "d987ce6dcaa29ba7-5fd4055ccc50a949-2",
+          "ratio": 1.0171225659954526,
+          "score": 1.0848364911520014,
+          "delivered": null,
+          "claimed_not_delivered": []
+        },
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm2",
+          "case_id": "b21d21feb14e5336-5fd4055ccc50a949-0",
+          "ratio": 1.0140747802493213,
+          "score": 1.025059818290929,
+          "delivered": null,
+          "claimed_not_delivered": []
+        },
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "6334f2aaf84ccc2f-5fd4055ccc50a949-2",
+          "ratio": 1.0131866476679114,
+          "score": 1.342132576061133,
+          "delivered": null,
+          "claimed_not_delivered": []
+        },
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-glmlow",
+          "case_id": "29e9820d1bc82c79-5fd4055ccc50a949-3",
+          "ratio": 1.0628448344543706,
+          "score": 1.1147156401177658,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b1a9398839a4",
+      "title": "Extend the per-step CUDA-graph fast path to the declared batch-8 shape with a shape-keyed graph cache, so b8 decode stops paying ~278 eager launches per token (",
+      "signature": "graph:decode_step:cache|runtime:graph_capture_warmup:reorder",
+      "mechanism": "The proven recipe 2e265ae58d07 collapsed b1's per-step launches into one 1.2 us replay but left batch 8 on the eager path; a shape-keyed graph makes the b8 forward one replay over static [8,...] buffers, removing ~2.48 ms/token of Python launch cost while the kernels themselves are unchanged, so b8 should drop from 2.94 ms/step toward the ~1.1 ms b1 device time plus KV-attention slack.",
+      "target_bottleneck": "engine_step host stall in b8_batch: launches_per_token 278 at 8.92 us/launch eager reproduces b8's 2.48 ms of launch cost inside its 2.94 ms/step; steady metrics show the graphed path exists only for batch 1",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "max_prompt_len": "256",
+        "max_model_len": "2048",
+        "tensor_parallel_size": "1",
+        "engine": "vllm-0.30.0"
+      },
+      "invariants": [
+        "graphs are keyed on shape and guarded by batch membership + seq-len bucket + greedy sampling; off-spec requests take the untouched eager path",
+        "no kernel or numerics change: the same eager kernel sequence is recorded and replayed, logits are bit-identical to the eager step",
+        "capture failures at load fall back to eager permanently for that key"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run1",
+          "case_id": "ae42620e93366c6b-b1a9398839a46575-4",
+          "ratio": 1.0226873166812225,
+          "score": 1.1138514081007198,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "02c92ad3918d",
+      "title": "Pre-enqueue the entire fixed-length greedy decode as back-to-back per-step CUDA-graph replays with the token-id feedback loop kept on-device (argmax output writ",
+      "signature": "graph:decode_step_graph:reorder|runtime:engine_step:cache",
+      "mechanism": "Greedy argmax is computed on-device and the winning token id already lives in the static graph input buffer; nothing about the step depends on host-visible data until the final token ids are needed, so all 128 replays can be queued ahead of execution. The GPU then runs step k+1's 1.2 us replay back-to-back with step k, removing the ~0.7 ms/step of host gap that currently leaves the device busy only 45% of wall time.",
+      "target_bottleneck": "host stall (90.1 ms / 107.7 ms of wall between graph replays; launch/sync gap on engine_step)",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "engine": "vllm-0.30.0",
+        "ignore_eos": "True",
+        "generated_len": "128"
+      },
+      "invariants": [
+        "token ids are produced by the same argmax over the same logits tensor; the on-device feedback path changes scheduling only, not numerics",
+        "guard: burst mode is entered only when facts hold (greedy sampling params, batch in {1,8}, generated length == 128, ignore_eos); any off-spec request (batch 3, prompt 300-520 or 1000-1100, non-default sampling) takes the general per-step engine loop with per-step sync",
+        "EOS is ignored per the declared facts; no early-stop predicate is evaluated on the hot path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm",
+          "case_id": "4449fb8ac4591e39-02c92ad3918d0ee6-0",
+          "ratio": 1.0430685274870195,
+          "score": 1.0492888249006158,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "95daad16b9c8",
+      "title": "Port the transferred fused decode-attention recipe onto the graph-captured pipeline: replace per-layer eager attention (mask build, repeat_kv expansion of 2 KV ",
+      "signature": "kernel:decode_attention:vectorize|runtime:graph_capture:cache",
+      "mechanism": "Eliminating the repeat_kv expand removes a 7x amplification of KV reads (2 real heads broadcast to 14) and turns ~24x15 attention kernels into 24 fused launches inside the replayed graph; online softmax in fp32 with a single pass over K reduces KV traffic toward the roofline's per-step floor contribution.",
+      "target_bottleneck": "kernel inefficiency: attention kernel count and KV expansion traffic inside the captured decode graph (repeat_kv materializes 7x-redundant K/V reads; ~15-20 kernels per layer pre-fusion inflate steady_step_device_s)",
+      "preconditions": {
+        "q_heads": "14",
+        "kv_heads": "2",
+        "head_dim": "64",
+        "batch_sizes": "[1, 8]",
+        "max_model_len": "2048",
+        "dtype": "float32"
+      },
+      "invariants": [
+        "fp32 softmax and accumulation, TF32 off; online (streaming) softmax changes accumulation order vs the two-pass reference \u2014 greedy token ids must be verified identical on all graded requests with fallback to the eager attention path on mismatch",
+        "guard: kernel checks head geometry (14/2/64) and batch \u2208 {1,8} and dtype float32; any other configuration uses the general SDPA path",
+        "length-aware: reads prefix length from device state so the same captured graph is valid for every step; off_long (prompt 1000-1100) exercises the fallback/general attention path and must stay token-exact"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm",
+          "case_id": "4449fb8ac4591e39-95daad16b9c8ab81-0",
+          "ratio": 1.0123860580665023,
+          "score": 1.018423381801812,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "1d73004fa8ce",
+      "title": "Extend the proven per-step CUDA-graph fast path to the declared batch-8 shape, because the current candidate still runs b8 decode eagerly at 2.96 ms/step with ~",
+      "signature": "graph:model_forward_batch_8_decode_step:cache|runtime:decode_loop:reorder",
+      "mechanism": "A shape-keyed graph cache keyed on (batch=8, step token=1) turns the b8 forward into a single ~1.2 us replay over static [8,...] input/KV buffers, removing ~2.48 ms/token of eager launch cost; the on-device greedy argmax feedback already proven for b1 is reused so no host-visible data is needed mid-decode.",
+      "target_bottleneck": "engine_step host stall on b8_batch (~2.5 ms/token eager launch overhead, b8_batch_speedup=1)",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "engine": "vllm-0.30.0",
+        "fast_path_batch": 8,
+        "max_prompt_len": 256,
+        "ignore_eos": "True"
+      },
+      "invariants": [
+        "batch != 8 or non-greedy or prompt > 256 falls back to the general vllm engine path",
+        "graph only replays kernels captured from the unmodified float32 forward; no kernel is replaced, so numerics are bit-identical to eager",
+        "KV pool bounds checked against max_model_len=2048; longer sequences fall back"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm2",
+          "case_id": "b21d21feb14e5336-d91f5da0961fb2ab-0",
+          "ratio": 1.051389917667443,
+          "score": 1.0627791746207615,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "f8f55182a331",
+      "title": "Diagnose why the batch-8 shape-keyed CUDA-graph fast path still leaves b8 decode at 2.94 ms/step with ~280 launches/token (identical to eager) \u2014 the guard or ca",
+      "signature": "graph:decode_step_graph_cache_batch_8_key:fix|memory:static_kv_cache_buffers:pad",
+      "mechanism": "b8's per-sequence prompt lengths (32-256) make the attention/KV shapes vary per request, so the shape guard rejects graph replay and every b8 step pays ~278 eager launches (8.93 us each \u2248 2.48 ms) on top of ~1.13 ms device time; padding the static KV region to a fixed capacity makes all b8 step shapes identical, so the forward becomes one ~1.2 us replay over static [8,...] buffers exactly like the proven b1 path, and the on-device argmax feeds the next step's input buffer.",
+      "target_bottleneck": "engine_step host launch stall on b8_batch (~2.5 ms/token of eager launch cost, b8_batch_speedup=1.01)",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "fast_path_batch": 8,
+        "max_prompt_len": "256",
+        "max_model_len": "2048",
+        "ignore_eos": "True"
+      },
+      "invariants": [
+        "guard re-checks batch==8, exactly 1 new token per sequence, greedy sampling, ignore_eos, prompt_len<=256; any miss routes to the general vllm eager path",
+        "off-spec requests (batch 3, prompt 300-520, prompt 1000-1100) never touch the padded buffers",
+        "argmax and all kernel math unchanged from the b1 graph path; only buffer shapes/padding differ, and padded KV positions are never read (logical length mask)"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm2",
+          "case_id": "91bf1a83081e7244-08d04c95592bdf5a-1",
+          "ratio": 1.0784176895841135,
+          "score": 1.146119862032633,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "44eb37540f4b",
+      "title": "Fix the b8-only anomaly that weight streaming achieves just 813 GB/s (vs 1645 at b1): the M=8 decode matmuls hit a cuBLAS tile path whose CTAs cover a small fra",
+      "signature": "graph:b8_shape_keyed_graph_cache:cache|kernel:decode_projections_at_m_8:vectorize",
+      "mechanism": "At M=8 the weight bytes per step are identical to M=1 (~2 GB) so the floor is the same, yet b8 runs 2.43 vs 1.2 ms/step \u2014 the extra time is pure kernel inefficiency of the M=8 GEMM path. A register-resident M=8 GEMV-style kernel streams each weight once from smem into 8 accumulators and can be split across all SMs, making b8's cost converge on b1's, i.e. ~2.43 -> ~1.0 ms/step (b8 total ~155 -> ~76 ms).",
+      "target_bottleneck": "kernel inefficiency: b8 decode GEMM path at 18% of GEMV bandwidth (b8_batch 2.43 ms/step vs 438 us floor \u2014 the entire b8 gap)",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "dtype": "float32",
+        "fast_path_batch": 8,
+        "phase": "decode"
+      },
+      "invariants": [
+        "guard: batch==8 and decode phase and fp32 and shapes match, else the existing general path (b1 kernels or eager) runs; off_shape batch 3 falls back",
+        "fp32 accumulation per output element is deterministic and in fixed K order; verify token ids against reference on b8_batch and on batch-3 off-spec via fallback"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm2",
+          "case_id": "3a41b12abf629d1a-67a96ab692ae5b77-3",
+          "ratio": 1.0211248854546155,
+          "score": 1.170331512835332,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "1ff4a052e411",
+      "title": "Replace every decode projection GEMV with a split-K persistent Triton fp32 kernel whose grid is sized to fill all 152 SMs, because the current kernels stream we",
+      "signature": "graph:decode_step_graph:cache|kernel:decode_linear_projections_qkv_o_gate_up_down_lm_head:vectorize",
+      "mechanism": "A single-CTA-per-few-rows GEMV leaves most of the 152 SMs idle while a row of 896 fp32 weights (3.5 KB) is latency-bound to reduce; split-K partitions the K dimension so every SM streams weights, and the two-stage fixed-order fp32 reduction keeps the arithmetic deterministic. Streaming 494M params x 4B at ~3500 GB/s instead of 1645 GB/s cuts the b1 device step from ~1.12 ms toward the 432 us floor.",
+      "target_bottleneck": "kernel inefficiency: weight streaming at 36% of GEMV-sustainable bandwidth inside the replayed decode step",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "dtype": "float32",
+        "engine": "vllm-0.30.0",
+        "phase": "decode",
+        "model": "Qwen2.5-0.5B"
+      },
+      "invariants": [
+        "guard: fast path applies only when batch in {1,8}, phase is decode, dtype is fp32, shapes match the packed layouts; otherwise the general torch addmm path runs",
+        "greedy token ids must match the reference engine exactly on b1_chat, b8_batch, and the off_shape/off_long grader requests via the fallback path",
+        "split-K partial sums are combined in a fixed deterministic order so the same input always yields the same output bits"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm2",
+          "case_id": "3a41b12abf629d1a-a97a20ce8d280aac-3",
+          "ratio": 1.032770828219481,
+          "score": 1.1836791591502396,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "be6e5ee51ed9",
+      "title": "Complete the epilogue fusion chain: fold the greedy argmax into the lm_head split-K kernel as a per-chunk partial (max, id) reduction combined by one tiny kerne",
+      "signature": "kernel:lm_head_gemv_argmax:fuse|runtime:on_device_token_feedback:cache",
+      "mechanism": "Each split-K chunk of the vocab projection already holds its slice of logits in registers; emitting (max, argmax) per chunk instead of the logits removes a full HBM round trip of the widest tensor in the model and replaces a 1.2 M-element serial-ish reduction with O(chunks) parallel work, all inside the replayed graph. Tie-breaking by lowest index reproduces torch.argmax semantics exactly.",
+      "target_bottleneck": "kernel inefficiency: logits materialization and separate argmax reduction per decode step",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "ignore_eos": "true",
+        "no_logprobs": true,
+        "phase": "decode"
+      },
+      "invariants": [
+        "guard: only when sampling is greedy, no logprobs requested, fixed length; any request with sampling params or logprobs uses the general sampler path",
+        "argmax tie-break: lowest vocabulary index wins, matching torch/torch.argmax exactly so token ids are bit-identical given identical logits",
+        "off-spec requests (which also declare sampling {}) still route through the guard on shape"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm2",
+          "case_id": "3a41b12abf629d1a-c15baf06ed4d4a42-3",
+          "ratio": 1.0196736738285095,
+          "score": 1.1686682503666392,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "52fe2a8097d3",
+      "title": "Replace the split-K two-stage reduction (HBM partial round trip + combine kernel) with a thread-block-cluster DSMEM reduction, so per-chunk partial sums never l",
+      "signature": "kernel:per_projection_combine_launch:remove|kernel:split_k_gemv_reduction:fuse",
+      "mechanism": "Each projection currently writes K/split partials to global memory and launches a tiny combine kernel (~5 projections x 24 layers of extra traffic and ~120 extra kernel tails per step); a cluster of CTAs reduces partials through distributed shared memory in a fixed rank order and writes the final row once, removing both the extra HBM traffic and the combine launches from the captured graph.",
+      "target_bottleneck": "kernel inefficiency: split-K partial-sum HBM write/read traffic and per-projection combine-kernel tail inside the replayed decode step",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "dtype": "float32",
+        "device_features": "thread-block clusters True"
+      },
+      "invariants": [
+        "cluster reduction adds partials in the same fixed chunk order as the current two-stage combine, so fp32 results are bit-identical",
+        "guard: fall back to two-stage split-K when cluster launch is unavailable or cluster size mismatches the split factor",
+        "off-spec shapes use the general path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm2",
+          "case_id": "346a468d3873b46c-b1163cdecd8f803b-4",
+          "ratio": 1.012894383504802,
+          "score": 1.1989419721749643,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "a8b476f33aeb",
+      "title": "Stream weights in the split-K decode GEMVs through TMA bulk-async double-buffered shared-memory pipelines, because the kernels currently reach only 1772 GB/s of",
+      "signature": "graph:per_step_cuda_graph_capture:cache|kernel:split_k_decode_gemv_qkv_gate_up_down_lm_head:vectorize",
+      "mechanism": "The split-K grid already fills 152 SMs but each CTA issues scalar fp32 loads with low occupancy of the memory pipeline; TMA bulk-async copies whole weight slabs into double-buffered smem while the previous slab is reduced, roughly doubling bytes-in-flight and moving achieved streaming bandwidth from ~1772 toward ~3200 GB/s, cutting b1 device time per step from ~1.03 ms toward ~0.65 ms.",
+      "target_bottleneck": "kernel inefficiency: weight streaming at 39% (b1) / 17% (b8) of the measured GEMV ceiling inside the replayed decode step",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "dtype": "float32",
+        "fixed_length_decode": "true",
+        "device_features": "TMA/bulk-async True"
+      },
+      "invariants": [
+        "fp32 multiply-add order inside each split-K chunk unchanged; only the weight load path (global->smem) changes, values are bit-identical",
+        "guard: query device TMA capability at load; if unavailable, replay the existing non-TMA split-K kernels",
+        "off-spec requests (batch 3, long prompts) take the general eager path unchanged"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0",
+          "run": "run-glm2",
+          "case_id": "346a468d3873b46c-d930b53732fa3501-4",
+          "ratio": 1.0469395080566863,
+          "score": 1.2392404765777039,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "d7bb8c054690",
+      "title": "Make per-sequence KV lengths a device-side input so the b8 decode graph's shapes are static and replay never falls back to eager as requests join and KV grows.",
+      "signature": "graph:model_forward:cache|kernel:decode_attention:reorder",
+      "mechanism": "The kernel reads the true sequence length from a small device buffer at run time, so the launch geometry and tensor shapes are identical every step; the graph cache key no longer includes KV length, so the ~278-launch eager fallback (8.93 us each, ~2.5 ms/step) during the batch-growth phase and at each length change is replaced by a ~1.2 us replay.",
+      "target_bottleneck": "b8 decode step at 4.58 ms/step (10.5x the 438 us/step floor) because varying per-request KV lengths defeat the shape-keyed CUDA-graph guard",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "engine": "vllm-0.30.0",
+        "tensor_parallel_size": "1",
+        "max_model_len": "2048",
+        "sampling": "greedy",
+        "fast_path_decode": "true"
+      },
+      "invariants": [
+        "attention softmax is computed only over the first len_i positions exactly as the eager path does; masked positions contribute exact zeros",
+        "lengths buffer is written from the scheduler's authoritative state before each replay",
+        "guard: if batch > 8 or tensor_parallel_size != 1 or max_model_len exceeded, run the general vLLM eager path",
+        "token_ids must equal the reference on scored and off-spec requests, reproducibly"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "bf3063e833ea79ca-d7bb8c05469087ce-0",
+          "ratio": 1.1249572087599837,
+          "score": 1.1148330277449139,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "c63a406fa00a",
+      "title": "Overlap each joining request's prefill with the ongoing b8 decode by chunking the joining prompt and interleaving one prefill chunk between decode graph replays",
+      "signature": "graph:b8_decode_graph:cache|runtime:chunked_prefill:reorder|scheduler:join_scheduling:overlap",
+      "mechanism": "Prefill is compute-shaped (fp32 GEMMs at 67 TFLOP/s) while decode is bandwidth-shaped (2 GB/step weight streaming); interleaving a 64-128 token chunk between replays uses SM cycles the memory-bound decode step leaves idle, and the joining request's KV fills progressively so the batch-8 graph keeps replaying at its static cadence instead of pausing for whole prefills.",
+      "target_bottleneck": "b8 growth-phase serialization: 7 joining prefills (up to 256 tokens each) currently halt the decode stream, inflating b8 total time far above its 12.31 ms prefill + 438 us/step floor",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "scenario": "b8_batch growth, requests join at steps drawn 1-40",
+        "sampling": "greedy",
+        "max_prompt_len": "256"
+      },
+      "invariants": [
+        "per-request greedy decoding is independent of batching order, so emitted token ids per request are unchanged; the joining request's first decode token is produced only after its complete prompt KV is written, exactly as the reference computes it",
+        "chunked prefill must use the exact chunked causal mask so each query position's attention sees precisely the reference set of keys \u2014 no approximation, values bitwise equal under the same fp32 kernels and fixed reduction order",
+        "guard: chunked-join path only for the declared growth scenario (fp32, TP=1, greedy); off-spec batches or any mask-shape failure fall back to the un-chunked scheduler path",
+        "reproducible: join order and chunk boundaries are deterministic given the request set"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "24d7ee958bca9750-c63a406fa00a8200-1",
+          "ratio": 1.0932824563523527,
+          "score": 1.21882739099569,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "df607ce5767b",
+      "title": "[sentinel 0] collapse the per-step scheduler round trip for a batch that cannot change membership (step_loop)",
+      "signature": "scheduler:step_loop:collapse_the_per_step_scheduler_round_trip_for_a_batch_that_cannot_change_membership_0",
+      "mechanism": "vLLM re-plans every step because requests may arrive, finish or be preempted; under a fixed batch with ignore_eos and no stop ids none of that can happen, so the plan is loop-invariant",
+      "target_bottleneck": "step_loop",
+      "preconditions": {
+        "sampling": "greedy",
+        "ignore_eos": true
+      },
+      "invariants": [
+        "token ids identical to stock vLLM",
+        "fall back to the normal scheduler whenever the batch can change"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "24d7ee958bca9750-c77f0d7b7fb306d0-1",
+          "ratio": 1.1882180170081733,
+          "score": 1.3246646895222793,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "3b110a2e4d24",
+      "title": "Widen and deepen the existing width-1 split-K GEMV that already carries b1 at 2051 GB/s: switch its scalar fp32 loads to 128-bit float4 accesses along the conti",
+      "signature": "graph:decode_graph:recapture|kernel:reduce:reorder|kernel:split_k_gemv:vectorize",
+      "mechanism": "Each thread currently issues 32-bit loads that keep too few bytes in flight per memory transaction; float4 loads quadruple bytes-in-flight per instruction and the deeper split-K raises the number of concurrent row-streams, pushing the achieved rate from 45% toward the measured 69%-of-copy GEMV ceiling \u2014 a pure occupancy/width fix on the kernel the engine already trusts numerically.",
+      "target_bottleneck": "b1 weight streaming at 2051 GB/s (45% of the 4594 GB/s GEMV ceiling): the b1 decode step's dominant term (1.03 ms/step vs 431 us floor) is memory-latency-bound scalar streaming, not bandwidth-saturated",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "dtype": "float32",
+        "hidden": "896",
+        "ffn": "4864",
+        "rows_16B_aligned": "row strides are multiples of 4 floats, so float4 loads are legal on the stored layout"
+      },
+      "invariants": [
+        "the accumulation order per output element is bit-identical to the current kernel (same split-K boundaries, same within-chunk element order; float4 only widens the load, and fp32 addition order within a thread is unchanged), so logits are bitwise identical \u2014 verify with a canary argmax comparison before adopting",
+        "guard: widened path only at the declared shapes with 16B-divisible strides; any tensor failing alignment falls back to the scalar path (general path preserved for off-spec)",
+        "no weight repack at load: layout on disk/HBM unchanged, so load_s is unaffected"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "6334f2aaf84ccc2f-3b110a2e4d2465fa-2",
+          "ratio": 1.0382011838949836,
+          "score": 1.3752684489259113,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6bf9dd2a8d38",
+      "title": "Batch the joining requests' chunked prefills into single fused GEMMs during the b8 growth phase (M = sum of pending chunk tokens across joiners) with adaptive c",
+      "signature": "scheduler:chunked_prefill_planner:cache",
+      "mechanism": "The current interleave runs one joiner's chunk at a time (M=64-128); concatenating concurrently-pending chunks raises M toward 256+, moving the SGEMM from latency-bound toward the compute-bound regime that fills decode's idle SM cycles, and the pre-planned schedule removes per-chunk host scheduling from the growth phase.",
+      "target_bottleneck": "b8 growth-phase duration: per-request 32-256-token prefill chunks execute as small M GEMMs interleaved between decode replays, underusing the 67 TFLOP/s fp32 compute that decode leaves idle",
+      "preconditions": {
+        "scenario": "b8_batch (requests join at steps 1-40)",
+        "max_prompt_len": "256",
+        "dtype": "float32",
+        "sampling": "greedy",
+        "engine": "vllm-0.30.0"
+      },
+      "invariants": [
+        "padded/masked rows in the concatenated GEMM contribute exactly zero to the outputs of real rows (row-independent GEMM), and per-row results are the reference fp32 GEMM values",
+        "guard: coalescing only when >=2 pending chunks and total M <= a precomputed cap; otherwise the existing single-chunk interleave runs unchanged",
+        "KV appends for each joiner still land in slot order at the same positions; attention masking per chunk is unchanged"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "eff2ba039eba1900-8672631fec62eea6-5",
+          "ratio": 1.0408223634595517,
+          "score": 1.4314101574024187,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "437678ceff02",
+      "title": "Precision-hardened contract-sanctioned speculative decoding: draft 3-4 tokens per step from a prompt/context n-gram table, then verify all drafted positions in ",
+      "signature": "kernel:verify_forward_projections:vectorize|runtime:precision_flags:cache|scheduler:step_loop:cache",
+      "mechanism": "Acceptance amortizes the fixed 2 GB weight stream over multiple delivered tokens per replay; with a typical 2-3 accepted tokens/step on chat-like text the effective bytes-per-token halves or better, moving the step toward the floor without changing any emitted token id (rejection re-emits from the verified logits).",
+      "target_bottleneck": "per-step weight streaming: each decode step moves ~2 GB of fp32 weights to emit one token, capping b1 at 1.01 ms/step and b8 at 2.62 ms/step against 431/438 us floors",
+      "preconditions": {
+        "sampling": "greedy",
+        "dtype": "float32",
+        "ignore_eos": "True",
+        "contract_allows": "speculative decoding with exact verification"
+      },
+      "invariants": [
+        "Acceptance test is exact greedy equality per drafted position against the fp32 verify logits; on first mismatch the reference token is the verify forward's own argmax, so the emitted sequence is artifact-identical by construction.",
+        "The verify forward must never call cuBLAS: route it through the custom fp32 split-K kernel whose summation order is fixed; assert allow_tf32==False at load and before every capture.",
+        "Guard: speculative path only when sampling is greedy, dtype fp32, ignore_eos consistent; off_eos and any non-greedy sampling fall back to the non-speculative path.",
+        "Draft lookup is host-side and deterministic; no RNG."
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "00e55d1d7b705271-38002dfa966c54f4-6",
+          "ratio": 1.1741337988965608,
+          "score": 1.680667045890026,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "d1e91974ede5",
+      "title": "Remap the split-K streaming GEMV's CTA-to-row assignment from strided/round-robin to contiguous output-row slabs (each CTA owns a contiguous block of rows strea",
+      "signature": "kernel:split_k_streaming_gemv_cta_mapping:reorder|memory:l2_policy:cache",
+      "mechanism": "With split-K spreading CTAs across the full matrix, each SM's outstanding transactions land on scattered DRAM pages, defeating row-buffer locality; contiguous slab ownership makes the union of live CTA streams a set of sequential page walks, raising effective bandwidth without touching any arithmetic.",
+      "target_bottleneck": "b1 (and b8) weight streaming at 2275 GB/s \u2014 50% of the 4594 GB/s GEMV ceiling; latency/occupancy retunes (more stages, more CTAs/SM, bulk-async) all regressed, leaving the DRAM access pattern itself as the untried lever",
+      "preconditions": {
+        "dtype": "float32",
+        "batch_sizes": "[1, 8]",
+        "fast_path_batch": 1
+      },
+      "invariants": [
+        "Only the CTA-to-row schedule changes; each row is still reduced by the same fixed split-K tree in the same order, so every output is bit-identical \u2014 verify by A/B id comparison.",
+        "Row padding uses exact-zero padding columns only where the weight matrix already has no data (never alters real values).",
+        "Guard: slab mapping used only on the declared decode shapes; general path keeps the original kernel."
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "00e55d1d7b705271-98f2e4805e20a17d-6",
+          "ratio": 1.048034656848193,
+          "score": 1.500167453122262,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b6db11265d6c",
+      "title": "Exploit the fact that termination is host-countable (ignore_eos=True, per-request max_tokens known at admission) to run the entire fixed-membership decode \u2014 all",
+      "signature": "graph:decode_graph_replay_loop:reorder|runtime:output_collection:cache|scheduler:step_loop_completion_check:cache",
+      "mechanism": "The replay loop's per-step host work (flag poll, queue submission, Python overhead) serializes against ~1.2 us graph replays; once steps are countable from max_tokens the host enqueues N replays and sleeps until an end-of-range event, so step cadence becomes pure device time.",
+      "target_bottleneck": "per-step host round trip between graph replays (device_busy_frac 0, b1 1.01 ms/step vs 431 us floor, b8 2.62 vs 438 us) \u2014 the host returns every step to check completion and feed the next replay",
+      "preconditions": {
+        "sampling": "greedy",
+        "ignore_eos": "True",
+        "fast_path_batch": "1",
+        "dtype": "float32"
+      },
+      "invariants": [
+        "Guard per request: fast loop only when the request's sampling params actually show ignore_eos true AND its max_tokens is known; if EOS can stop generation (off_eos spec) the per-step checked loop runs unchanged.",
+        "Greedy argmax feedback already lives in the static graph input buffer; no numerics change, only host scheduling.",
+        "Token buffer D2H once per request; ids are the graph's own outputs, bit-identical."
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "00e55d1d7b705271-adeb2e0d8401dafc-6",
+          "ratio": 1.0151252315929848,
+          "score": 1.4530605675376813,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "be95cfc647ae",
+      "title": "Fix the off_long 0.627x regression at scheduler admission rather than inside the kernels: requests whose prompt length exceeds the declared max_prompt_len (256)",
+      "signature": "kernel:decode_projection_dispatch:cache|scheduler:request_admission:reorder",
+      "mechanism": "Prior M-threshold fixes regressed because the guard itself ran on the declared hot path and still let mixed-shape work into the specialised engine; an admission-time bypass gives 1000-1100-token prefills the compute-bound cuBLAS fp32 path they want while leaving the captured decode graphs byte-identical to the current best.",
+      "target_bottleneck": "off-spec long-prompt prefill dragged through decode-shaped streaming kernels (offspec_speedup 1.08, off_long 0.627x), and per-projection dispatch checks that previously regressed the declared path when added",
+      "preconditions": {
+        "max_prompt_len": "256",
+        "batch_sizes": "[1, 8]"
+      },
+      "invariants": [
+        "Declared requests (prompt<=256, batch 1/8, greedy) take exactly the same specialised path as today \u2014 ids and timing of scored runs unchanged.",
+        "The admission guard is a pure host integer/flag compare executed once per request, before the first forward.",
+        "The general path is the unmodified reference path, so off-spec outputs are identical to reference by construction."
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "00e55d1d7b705271-b3d6d6606eda93a6-6",
+          "ratio": 1.0245420453870695,
+          "score": 1.4665398904529012,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "e2fa6250212a",
+      "title": "Fuse each layer's FFN gate and up projections into one slab-streaming kernel whose CTA owns a contiguous block of output rows R and streams the matching rows of",
+      "signature": "kernel:ffn_gate_up_projections_swiglu:fuse|memory:intermediate_activation_buffer:cache",
+      "mechanism": "In a bandwidth-bound step the arithmetic and the activation traffic are free relative to the 2 GB weight stream; fusing removes the serialization point where the memory pipeline empties between the two projection kernels and the elementwise swiglu launch, so the slab stream stays continuously in flight across the whole FFN.",
+      "target_bottleneck": "inter-kernel memory-pipeline drain inside the captured decode step: b1 streams at 2373 GB/s (52% of the 4594 GB/s GEMV ceiling) and the residual is consistent with ~150 kernel boundaries per step each draining and refilling the streaming pipeline",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "dtype": "float32",
+        "model": "Qwen2.5-0.5B (ffn 4864, hidden 896)",
+        "fast_path_width": "M <= 64"
+      },
+      "invariants": [
+        "per-output-row accumulation order unchanged (same split-K partitioning, deterministic), silu in fp32 exactly as the reference elementwise op \u2014 the only arithmetic rearrangement is fusing an elementwise op whose inputs are the row's own outputs, bit-preserving",
+        "guard: M > 64 or off-spec shape routes to the general path; the fused kernel is selected once at capture time, adding zero per-step host checks",
+        "TF32/autocast disabled and asserted at load"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "f1e91194a6e29292-36f0ed57faf6b0ad-7",
+          "ratio": 1.0451835414920074,
+          "score": 1.7566055350922474,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ad05f84fc7da",
+      "title": "Widen the proven fused slab-streaming projection kernels (contiguous-row ownership, float4 weight streams, gate/up fusion) from width-1 to width-8 so each fp32 ",
+      "signature": "graph:b8_decode_graph:recapture|kernel:slab_streaming_projection:vectorize|scheduler:dispatch_guard:guard",
+      "mechanism": "The weight-load path that won b1 its 2391 GB/s (slab ownership, float4, split-K depth) is left byte-identical; only the epilogue widens so each loaded weight element multiplies 8 activation vectors in registers. HBM traffic per step stays ~2 GB but now serves 8 sequences, cutting effective bytes-per-token by ~8x and moving b8 toward the same fraction of the GEMV ceiling b1 reaches.",
+      "target_bottleneck": "b8 decode weight streaming at 628 GB/s (14% of the 4594 GB/s GEMV ceiling) \u2014 the dominant term of the 3.0 ms/step b8 decode vs its 438 us/step floor",
+      "preconditions": {
+        "batch_sizes": "[1, 8]",
+        "dtype": "float32",
+        "sampling": "greedy",
+        "fast_path_batch": 8,
+        "max_model_len": "2048"
+      },
+      "invariants": [
+        "fp32 accumulation with the identical per-row term order as the width-1 kernel (only the accumulator set widens; no term reassociation), TF32 and autocast asserted off at load",
+        "guard tests B==8 plus fixed membership and falls back to per-slot width-1 kernels, then the general engine, otherwise",
+        "off-spec batches (3) never enter the widened path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "47727bfa06d3d74d-ad05f84fc7da8e50-8",
+          "ratio": 1.0164218806257177,
+          "score": 1.674278627787137,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b2e3c4323b2e",
+      "title": "Split the admission bypass so only the PREFILL of over-long prompts routes to the general engine while their greedy batch-1 DECODE returns to the specialised fi",
+      "signature": "memory:kv_capacity_check:guard|scheduler:admission_controller:reroute",
+      "mechanism": "Decode cost is independent of prompt length once attention reads lengths from the device-side buffer and the KV append is contiguous per slot; only the large-M prefill GEMMs need the compute-bound general path, so the bypass is narrowed to exactly the phase that regressed before.",
+      "target_bottleneck": "off_long 0.983x \u2014 the worst rigidity leg: long-prompt requests are currently routed end-to-end through the unmodified engine (the admission bypass of be95cfc647ae), forfeiting the ~4x decode speedup on ~64-192 decode steps that dominate that request",
+      "preconditions": {
+        "fast_path_batch": 1,
+        "sampling": "greedy",
+        "max_model_len": "2048",
+        "kv_buffers": "preallocated to 2048, device-side lengths"
+      },
+      "invariants": [
+        "prefill of any M > 256 stays on the unmodified general path (the proven fix for the 0.627x/0.832x regressions)",
+        "decode admitted only when batch==1, greedy, fp32, total length within the preallocated KV capacity; otherwise the general engine runs end-to-end",
+        "token stream splice between general prefill and specialised decode is exact \u2014 KV state is written by the prefill and read with device-side lengths"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "47727bfa06d3d74d-b2e3c4323b2ef161-8",
+          "ratio": 1.0484872137771988,
+          "score": 1.7270975438413145,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "c8d1643af0c7",
+      "title": "Set the speculative draft depth per step from the longest n-gram match length visible before launch (cap 8 for b1, 4 for b8) instead of a fixed 3-4, because the",
+      "signature": "graph:verify_graph:capture|scheduler:speculative_drafter:adaptive",
+      "mechanism": "Verification is memory-bound: a width-9 b1 verify costs the same ~2 GB stream as a width-4 one, so marginal draft positions are free until acceptance stops; the host already knows the match length before the step, so no wasted width is ever launched.",
+      "target_bottleneck": "accepted tokens per 2 GB weight stream in b1 (currently ~2-3 with fixed-depth drafts against a 431 us/step memory floor)",
+      "preconditions": {
+        "sampling": "greedy",
+        "dtype": "float32",
+        "scenario": "b1_chat / b8_batch",
+        "compute_floor": "verify width <= 9 keeps fp32 FLOPs under the 431 us memory floor"
+      },
+      "invariants": [
+        "acceptance remains the exact greedy prefix comparison; padded verify positions contribute exact zeros and are never written to KV, so the artifact is reference-identical",
+        "fp32 only; deterministic",
+        "depth cap derived from the measured compute floor, asserted at load"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "47727bfa06d3d74d-c8d1643af0c75995-8",
+          "ratio": 1.0145265244217427,
+          "score": 1.6711565438918106,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "9c5b1f47c267",
+      "title": "Broaden to the roofline term no recent generation has moved \u2014 engine load time (36.4 s vs the 26.5-29 s earlier generations proved reachable, and it is part of ",
+      "signature": "graph:capture_sweep:trim|memory:weight_repack_pipeline:overlap|runtime:lazy_capture_fallback:guard",
+      "mechanism": "Setup work runs serially today although its three phases occupy disjoint resources: repack is copy-bound, capture is launch/host-bound, warmup is device-bound. Overlapping them across streams with event ordering (a graph captures only after the repack event for its weight set) and trimming the FULL capture sweep to the widths actually observed collapses the load window without touching a single decode kernel or numeric path.",
+      "target_bottleneck": "engine load time (36.4 s serial setup: repack, 83-shape FULL graph capture, warmup) \u2014 a wall-clock term untouched while every recent candidate attacked decode step time and failed",
+      "preconditions": {
+        "dtype": "float32",
+        "batch_sizes": "[1, 8]",
+        "sampling": "greedy",
+        "host_cpus": "8"
+      },
+      "invariants": [
+        "captured graphs are byte-identical in kernel sequence to what the FULL sweep would capture \u2014 only the set of pre-captured shapes changes",
+        "the lazy fallback step runs under the strict fp32 interlock (the earlier attempt at load-time trimming failed exactly on a non-reproducing fallback step); on any interlock failure the request falls back to the reference path",
+        "decode numerics untouched: token_ids identical on every scored and off-spec request"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-jitter",
+          "case_id": "54910d6b9a448ded-9c5b1f47c267a4e7-15",
+          "ratio": 1.024325248338414,
+          "score": 1.7421887919417565,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "35ad58d95559",
+      "title": "[sentinel 3] pre-resolve the per-call dtype/shape/backend dispatch the facts make constant (dispatch)",
+      "signature": "runtime:dispatch:pre_resolve_the_per_call_dtype_shape_backend_dispatch_the_facts_make_constant_3",
+      "mechanism": "the engine re-decides on every call what cannot vary once model, dtype and batch are fixed",
+      "target_bottleneck": "dispatch",
+      "preconditions": {
+        "dtype": "float32",
+        "architecture": "Qwen2ForCausalLM"
+      },
+      "invariants": [
+        "the selected kernel is deterministic and token-exact \u2014 it need not be the one stock vLLM picks",
+        "dispatch restored for any unexpected shape"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "run-glmlow",
+          "case_id": "f4003d4a61b47fd9-4517fe900d27c24f-2",
+          "ratio": 1.0381886153694342,
+          "score": 1.0488037425425547,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6ee5cd2f5ee5",
+      "title": "Repair the sampling-general leg: off_noeos (temperature 0.0, ignore_eos True) must reach a correct argmax path \u2014 route temperature==0 sampling to the greedy fas",
+      "signature": "runtime:eos_rule:cache|runtime:sampler:reorder",
+      "mechanism": "temperature 0.0 in vllm is argmax-equivalent but often still builds penalty/top-k/top-p tensors; detecting it up front routes off_noeos to the same deterministic argmax as the scored path, with ignore_eos only changing the stop rule, not the sampler",
+      "target_bottleneck": "offspec correctness: requests with sampling {'temperature': 0.0, 'ignore_eos': True} risk hitting stripped or over-specialised sampler machinery; repair the worst-behaving off-spec sampling leg",
+      "preconditions": {
+        "sampling": "greedy",
+        "ignore_eos": "False",
+        "offspec": "off_noeos temperature 0.0 ignore_eos True"
+      },
+      "invariants": [
+        "guard kept: any request with temperature>0, top_p<1, top_k>0 or penalties runs the untouched general sampler; the b1 greedy and temperature-0 paths are both exact argmax over fp32 logits (bit-identical token choice)",
+        "ignore_eos=True only removes the stop check; emitted tokens unchanged",
+        "run-to-run determinism: no RNG anywhere on these paths"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-qwen05",
+          "case_id": "543bf32eb188421e-6ee5cd2f5ee59883-0",
+          "ratio": 1.013984294945055,
+          "score": 1.0187806342032517,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "f1cec267dc82",
+      "title": "Issue cp.async.bulk.prefetch.L2 for the next layer's weight tiles from the current layer's kernel and mark one-shot streamed weights evict_first via a fractiona",
+      "signature": "kernel:weight_streaming_kernels:prefetch|memory:l2_policy:reorder",
+      "mechanism": "Weights are read once per step and never re-read that step (1.98 GB >> 129 MB L2), yet default policy lets them evict activations that are re-read; evict_first on the stream plus next-layer prefetch overlaps HBM latency with compute, raising the 3.0 TB/s achieved by gemv2T toward 4.5 TB/s.",
+      "target_bottleneck": "memory system \u2014 L2 thrash between one-shot weight streams and reused activations (kernel-inefficiency term; host term left alone)",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "L2": "129.2 MB",
+        "device": "GB200 sm 10.0",
+        "dtype": "float32"
+      },
+      "invariants": [
+        "prefetch and policy move data only; no arithmetic change",
+        "deterministic: same addresses prefetched every step (layer schedule is static in the captured graph)",
+        "guard: policy applied on the specialised decode stream; general path keeps default policy"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-qwen05-high",
+          "case_id": "efcb68c632669eb6-705e1d1f23ffccad-0",
+          "ratio": 1.1098275404349174,
+          "score": 1.1097155314981562,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "51f53e434f73",
+      "title": "Delete the leftover per-call dtype/device/backend re-resolution branches that the pre-resolve recipe made constant, collapsing to one resolved decode path behin",
+      "signature": "runtime:per_call_dispatch:simplify",
+      "mechanism": "Specialisation accreted dispatch short-cuts; each is a host branch per call and an untested path. One entry guard that verifies the resolved config replaces dozens, shortening the Python critical path without changing any kernel.",
+      "target_bottleneck": "engine_step host overhead from accreted dispatch branches",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B",
+        "dtype": "float32",
+        "engine": "vllm-0.30.0",
+        "batch_sizes": "[1]"
+      },
+      "invariants": [
+        "numerics untouched: no kernel or algorithm changes",
+        "the entry guard still protects every fact the deleted branches checked; a mismatch routes to the general dispatcher, which the four off-spec scenarios exercise",
+        "deleted branches were dispatch-only: proven by off_batch4/off_wide/off_ultralong/off_noeos all passing through the surviving guard"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-qwen05-high",
+          "case_id": "efcb68c632669eb6-d2f9fb3e144f4773-0",
+          "ratio": 1.046399484277484,
+          "score": 1.0462938767939867,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "cb6a206859d8",
+      "title": "Simplify the sampling stack to its irreducible form: delete the leftover penalty/top-k/top-p construction and the per-step sampler state machinery that the gree",
+      "signature": "runtime:sampler:delete|scheduler:stop_checks:simplify",
+      "mechanism": "The sampling-strip recipe (x1.06 elsewhere) was partially applied; remnants still build penalty and sampler state per step. Greedy with no logprobs needs one argmax; temperature-0 is argmax-equivalent so the same call site serves off_noeos. Deleting the rest removes per-step host work and one whole class of guards.",
+      "target_bottleneck": "host stall \u2014 per-step sampling machinery Python that greedy decode pays for but never uses",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "sampling": "greedy",
+        "engine": "vllm-0.30.0",
+        "ignore_eos": false
+      },
+      "invariants": [
+        "argmax tie-breaking identical to torch (lowest index); artifact unchanged",
+        "guard: any request with temperature!=0, top_k/top_p set, or logprobs requested -> full sampler (off-spec sampling legs hit this)",
+        "off_noeos (temperature 0.0, ignore_eos True) routes to the shared argmax with the EOS compare disabled \u2014 matching the transferred recipe that made that leg correct"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-qwen05-high",
+          "case_id": "f37af52f8c3ce6d5-10b08e0706efa5b6-1",
+          "ratio": 1.0109741344190033,
+          "score": 1.1218936989076727,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6bb79e39b81a",
+      "title": "Route the 48 std::enable_if projection calls per step (2 per layer, 595 MB/step at 1.97 TB/s) through the same gemv2T kernel family the faster path already uses",
+      "signature": "kernel:gemv2t_kernel_val:cache|runtime:projection_dispatch:vectorize",
+      "mechanism": "When two families in the same step differ, the slower one's target is the faster one. Replacing the torch elementwise/addmm path for M=1 with the GEMV kernel that already sustains 3.02 TB/s moves 595 MB/step from 1.97 to ~3 TB/s, saving ~90 us/step, and removes 48 kernel launches from the step.",
+      "target_bottleneck": "kernel inefficiency \u2014 wrong kernel family for half the weight bytes: enable_if runs at 43% of what the GEMV family demonstrates on the same device in the same step",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "sampling": "greedy",
+        "engine": "vllm-0.30.0",
+        "model": "Qwen2.5-0.5B",
+        "hidden_size": 896,
+        "ffn_size": 4864,
+        "dtype": "float32"
+      },
+      "invariants": [
+        "both kernels compute the same fp32 dot products; per-output accumulation order must be verified element-wise against the addmm result before enabling, and the guard falls back to addmm for M>1 or non-fp32",
+        "greedy artifact must be identical, not merely close: tie-breaking in later argmax depends on exact values",
+        "off-spec shapes (batch 4/16) keep the general addmm path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-qwen05-high",
+          "case_id": "f37af52f8c3ce6d5-25cdf7840b87ef01-1",
+          "ratio": 1.0678834958537127,
+          "score": 1.1850469011794118,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2822993df87d",
+      "title": "Attack the 545 MB/step of weight traffic that has no kernel row -- the 544 MB tied lm_head projection -- with a fused tiled logits+argmax kernel that streams th",
+      "signature": "graph:decode_graph:reorder|kernel:lm_head:fuse|memory:embed_tokens_weight:repack",
+      "mechanism": "Weight bytes per step are 1976 MB; the two measured GEMV families cover 1431 MB and the remaining 545 MB matches vocab*hidden*4 = 544.6 MB exactly. That traffic is running at an unmeasured and likely poor rate. Streaming it as one contiguous aligned GEMV at the 3.03 TB/s the fast family already achieves takes it from an unknown cost to ~180 us, and fusing argmax into the epilogue avoids materialising and re-reading a 608 KB logits vector.",
+      "target_bottleneck": "weight streaming | 545 MB/step (28% of the step's weight bytes) attributed to no kernel",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "sampling": "greedy",
+        "dtype": "float32",
+        "fast_path_batch": 1,
+        "tied_embeddings": "True",
+        "vocab_size": "151936",
+        "hidden_size": "896"
+      },
+      "invariants": [
+        "numerics: the fp32 dot products keep a fixed split-K combine order, so reassociation is deterministic and bounded at ~1e-6 relative, two orders inside the 1e-4 gate",
+        "the raw logits tensor is still produced bit-reproducibly for the gate; argmax fusion only adds an epilogue, it does not remove the output",
+        "ties in argmax resolve to the lowest index, matching the reference",
+        "guard: batch==1 and greedy; any other sampling takes the unfused logits path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-opus5-qwen05",
+          "case_id": "ba1d814b87a54c4f-2988d8643a1d01ce-0",
+          "ratio": 1.015559523197202,
+          "score": 1.0166948955075026,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "5324aba22ebd",
+      "title": "Delete the now-dead addmm/elementwise projection path left behind when the 48 std::enable_if calls were rerouted to the gemv2T family, collapsing to one project",
+      "signature": "runtime:decode_fast_path:consolidate|runtime:linear_projection:remove",
+      "mechanism": "The gemv2T reroute won 1.07x by sending all 48 projection calls through the faster family; the slower branch it replaced is still compiled in and still tested on every call. Deleting it removes 48 host-side branches per step and one untested code path, without changing a single kernel that actually runs. Proof it is not load-bearing: every scenario, declared and off-spec, already executes the gemv2T leg.",
+      "target_bottleneck": "engine_step | accreted dual-path dispatch on the projection hot path",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "dtype": "float32",
+        "hidden_size": "896",
+        "fast_path_batch": 1
+      },
+      "invariants": [
+        "numerics unchanged: the surviving kernel is the one already producing the scored result",
+        "guard kept: the single entry guard still verifies batch, dtype and weight layout, and the general eager path (not the deleted branch) is the fallback",
+        "off_batch4 and off_wide prove the general path still works without the deleted branch"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-opus5-qwen05",
+          "case_id": "ba1d814b87a54c4f-5324aba22ebde956-0",
+          "ratio": 1.1019361728073993,
+          "score": 1.1031681122356125,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "54ab17baa54a",
+      "title": "Move detokenization, stop-string checking and output-object assembly off the critical path onto a second thread that consumes a ring buffer of sampled token ids",
+      "signature": "memory:token_transfer:pipeline|runtime:engine_step:reorder|runtime:output_processor:overlap",
+      "mechanism": "The step is launch -> sync -> postprocess -> launch, so every microsecond of detokenization is a microsecond the device is idle. Issuing the next replay before touching the previous result makes postprocessing concurrent with 1.13 ms of device work, which is more than enough to hide it. The pinned-buffer D2H on a separate stream removes the implicit sync that a pageable copy forces.",
+      "target_bottleneck": "engine_step | serialised host post-processing between steps",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "sampling": "greedy",
+        "engine": "vllm-0.30.0",
+        "fast_path_batch": 1
+      },
+      "invariants": [
+        "numerics unchanged: the sampled ids are identical, only when the host reads them moves",
+        "guard: the speculatively launched step is discarded if the previous step's token was EOS and ignore_eos is False, so no extra token reaches the artifact",
+        "the emitted text is assembled in strict token order by the consumer thread"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-opus5-qwen05",
+          "case_id": "ba1d814b87a54c4f-54ab17baa54aa620-0",
+          "ratio": 1.0275889481449547,
+          "score": 1.0287377690771062,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "57dc94691537",
+      "title": "Make off_ultralong (24000-32000 prompt) a first-class path: it exceeds the declared max_prompt_len of 22000, so today it almost certainly falls off every specia",
+      "signature": "graph:graph_pool:capture|memory:kv_cache:preallocate|scheduler:prefill:specialize",
+      "mechanism": "Every specialised path keys on the declared facts; off_ultralong violates max_prompt_len by up to 45%, so any guard written against 22000 rejects it and it runs on the unspecialised engine. Sizing arenas and graph buckets to max_model_len (32768) rather than max_prompt_len (22000) costs nothing in the declared scenario and makes the worst off-spec leg take the fast path. offspec_speedup is currently 0.997 -- there is a whole scenario's worth of headroom here.",
+      "target_bottleneck": "off-spec | off_ultralong, the leg whose prompt exceeds every declared bound",
+      "preconditions": {
+        "max_model_len": "32768",
+        "max_prompt_len": "22000",
+        "batch_sizes": "[1]",
+        "offspec_prompt_len": "24000-32000"
+      },
+      "invariants": [
+        "numerics unchanged: chunked prefill keeps per-chunk fp32 accumulation and the same attention combine order as single-shot prefill",
+        "guard kept: the batch==1 and greedy guards remain; only the prompt-length bound is widened to max_model_len, and prompts beyond 32768 still fall back",
+        "the in-spec b1_chat path is byte-identical to before"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-opus5-qwen05",
+          "case_id": "ba1d814b87a54c4f-57dc94691537b8df-0",
+          "ratio": 1.1648273597028493,
+          "score": 1.1661296100390222,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ead377d7a8a3",
+      "title": "Harden the sampling-general leg so off_noeos and the empty-sampling off-spec cases are provably correct: one classifier up front maps {} and temperature==0.0 to",
+      "signature": "runtime:sampler:remove|runtime:sampler:specialize|runtime:stop_checker:simplify",
+      "mechanism": "Three of the four graded off-spec scenarios pass sampling {} and one passes temperature 0.0 with ignore_eos. If the specialised engine only recognises the literal declared greedy config, those legs either build full penalty/top-k/top-p state per step or take an untested branch. A single classifier makes them share the one fast deterministic argmax, which is both faster and the only path that gets exercised often enough to stay correct.",
+      "target_bottleneck": "off-spec | correctness and speed of the non-declared sampling legs (off_noeos, off_batch4, off_wide use sampling {})",
+      "preconditions": {
+        "sampling": "greedy",
+        "ignore_eos": "False",
+        "offspec_sampling": "{} and {'temperature': 0.0, 'ignore_eos': True}"
+      },
+      "invariants": [
+        "numerics: argmax over fp32 logits with lowest-index tie-breaking, identical to the reference greedy decision rule",
+        "guard kept: any sampling parameter outside the recognised deterministic set (top_k, top_p, nonzero temperature, seed, logprobs) routes to the full sampler, which is retained in full",
+        "ignore_eos=True changes only when generation stops, never which token is chosen"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-opus5-qwen05",
+          "case_id": "ba1d814b87a54c4f-ead377d7a8a38b48-0",
+          "ratio": 1.0300346040328883,
+          "score": 1.0311861591523643,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "bc74c91df635",
+      "title": "Attack the small-kernel tax rather than prefill: collapse the ~12 kernels per layer into 3 fused persistent kernels (norm+QKV+RoPE+cache, attention+O+residual, ",
+      "signature": "graph:decode_step:cache|kernel:decoder_layer:fuse|kernel:decoder_layer:fuse",
+      "mechanism": "The attribution is explicit: 155 kernels/step under 2.4 us cost 296 us of the 1122 us device step, and fusing to one per layer would leave 46 us. These kernels are not bandwidth-limited -- triton_per_fused_fused_add_rms_norm at 2.4 us moves a few KB. They are paying launch, scheduling and tail. Fusing the elementwise and norm work into the GEMV epilogues that already touch the same registers removes both the launches and the round trip of the activation vector through HBM. Three kernels per layer is the granularity where the KV-cache dependency and the attention backend boundary force a break.",
+      "target_bottleneck": "kernel inefficiency | 296 us/step spent by 155 kernels that are each under 2.4 us",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B",
+        "layers": "24",
+        "hidden": "896",
+        "ffn": "4864",
+        "dtype": "float32",
+        "batch_sizes": "[1]",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "numerics unchanged: fusion changes where a value lives, not what is computed; the RMSNorm reduction keeps its existing tree order and fp32 accumulation",
+        "the GEMV K-loop reduction order inside each fused kernel is fixed at compile time, identical every run",
+        "guard: fused path requires batch==1 and the declared hidden/ffn/head geometry; any other shape dispatches to the existing per-op kernels",
+        "SiLU is computed in fp32 with the same expression as the reference, no polynomial approximation"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-opus5-qwen05",
+          "case_id": "10d74d7a31b913cf-bc74c91df6355fcc-1",
+          "ratio": 1.0127005950368024,
+          "score": 1.1809401499765522,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "600c2bf94b80",
+      "title": "Persist every captured graph and its bucket metadata to an on-disk cache keyed by model, dtype, device and bucket ladder, so widening the ladder for off-spec co",
+      "signature": "graph:graph_cache:cache|memory:static_buffers:reorder|runtime:warmup:elide",
+      "mechanism": "Each additional bucket the generality line adds costs a capture at load. Making captures reusable across runs decouples ladder width from load_s, which removes the standing reason not to widen coverage for off_wide, off_batch4 and off_ultralong at the same time.",
+      "target_bottleneck": "load_s | 26.4 s of capture and warmup that grows with every bucket the first-class-path line adds",
+      "preconditions": {
+        "device": "cuda:0",
+        "engine": "vllm-0.30.0",
+        "model": "Qwen2.5-0.5B",
+        "dtype": "float32",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics unchanged: a replayed graph executes the same kernels; the cache stores the plan, not any result",
+        "guard: the cache key includes model weight hash, torch build and SM version; any mismatch falls back to a full capture",
+        "static buffer addresses are re-bound and verified after load; a failed verification discards the cache entry"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-opus5-qwen05",
+          "case_id": "10d74d7a31b913cf-600c2bf94b809703-3",
+          "ratio": 1.0364831132519583,
+          "score": 1.2086736486685377,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "326ef7bdd467",
+      "title": "Collapse the vLLM EngineCore process boundary for the declared single-sequence case: run the core in-process and call it directly, deleting the per-step ZMQ rou",
+      "signature": "runtime:api_layer:specialize|runtime:engine_core_client:inline|scheduler:output_processor:fuse",
+      "mechanism": "0.72 ms of host time per step is two orders above the launch cost of 9 kernels, so it is structural: in vLLM v1 each step crosses a process boundary with serialisation in both directions plus a queue hop before outputs reach the caller. With one sequence, one GPU and one process there is nothing for the boundary to buy; a direct in-process call removes the serialisation, the socket wakeups and the extra thread scheduling entirely.",
+      "target_bottleneck": "engine_step | per-step inter-process handoff on 8 Neoverse cores, which plausibly dominates the 0.72 ms/step host gap that 9 launches at 8.5 us cannot explain",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0",
+        "tensor_parallel_size": "1",
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "numerics unchanged: no kernel, dtype or order of arithmetic is touched",
+        "guard: in-process mode is selected at admission only when tp==1, one running request and the declared device; multi-request or multi-GPU use keeps the stock client",
+        "output objects delivered to the caller keep identical fields and ordering"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-opus5-qwen05",
+          "case_id": "d6a1ec4ee3b56a6a-326ef7bdd467731d-6",
+          "ratio": 1.0294340976543552,
+          "score": 1.2434554493940109,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "03f90828032f",
+      "title": "Attack the weight-streaming term nobody has moved: repack all 494M bf16 parameters into one TMA-shaped contiguous arena and stream it with cp.async.bulk plus an",
+      "signature": "kernel:gemv:prefetch|kernel:next_layer_warmup:prefetch|memory:l2_policy:cache|memory:weight_arena:pack",
+      "mechanism": "A batch-1 decode step is pure weight streaming: ~1 GB of bf16 weights at 4562 GB/s is ~220 us, but the measured rate is 420 GB/s. That gap is layout and issue, not bytes: many small cuBLAS tiles with unaligned strides cannot use the bulk path and thrash L2 with one-shot weight lines. A contiguous 16B/128B-aligned arena with few large TMA copies, an evict_first policy for streamed weights and L2 prefetch of the next layer removes the three documented causes.",
+      "target_bottleneck": "weight streaming achieving 420 GB/s of the 4562 GB/s a GEMV can sustain (9%)",
+      "preconditions": {
+        "dtype": "bfloat16",
+        "batch_sizes": "[1]",
+        "device": "cuda:0",
+        "tensor_parallel_size": "1",
+        "features": "TMA/bulk-async True",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "numerics unchanged: repacking is pure data movement; the same bf16 values are multiplied in the same order with fp32 accumulation",
+        "TMA zero-fill on the ragged last tile contributes exact zeros, preserving the arithmetic",
+        "reduction order fixed at compile time per tile count, so run-to-run reproducible",
+        "guard: the arena path requires the TMA/cluster features probed True at init and the exact declared layer shapes; if the probe fails or shapes differ, the original weight tensors (kept as views into the arena) are used by the stock kernels"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "2ac9d0fa822f9b22-03f90828032f35df-0",
+          "ratio": 1.068996928871417,
+          "score": 1.0493932916420718,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "497835210f1c",
+      "title": "Attack the prefill term the decode-focused lineage has ignored: 118.6 ms of the 245 ms floor is prefill, so fuse the prefill path into large tensor-core GEMMs o",
+      "signature": "graph:prefill_step:capture|kernel:prefill_gemm:tile|memory:activation_arena:cache|scheduler:chunked_prefill:batch",
+      "mechanism": "Prefill is compute-bound and is nearly half the analytical floor, yet every recipe so far has moved host overhead in decode. A prefill that runs at tensor-core rates with bf16 operands and fp32 accumulation (the reference precision) and that does not re-enter Python per chunk converts the largest untouched term. Bucketed graph capture also removes the allocator churn that makes long prompts expensive.",
+      "target_bottleneck": "prefill: 118.63 ms of the 245.05 ms analytical floor, untouched by any recipe in the lineage",
+      "preconditions": {
+        "max_prompt_len": "22000",
+        "min_prompt_len": "10",
+        "batch_sizes": "[1]",
+        "dtype": "bfloat16",
+        "layers": "24",
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "bf16 operands with fp32 accumulation only -- the same precision the reference prefill uses; TF32 explicitly disabled and asserted at init",
+        "chunk boundaries change only the order of the attention reduction, which is an allowed reassociation; the chunk count is fixed by prompt length so the order is reproducible",
+        "guard: bucketed graphs require the prompt to fit the largest bucket (32768, covering off_ultralong); a longer prompt runs the stock eager prefill",
+        "artifact identical: same logits feed the first sampled token"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "2ac9d0fa822f9b22-497835210f1cfba0-0",
+          "ratio": 1.3911905839668428,
+          "score": 1.3656784475065826,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "4f2811c4f83c",
+      "title": "Capture N=8 consecutive decode steps in one CUDA graph with on-device position/slot increment and an on-device stop predicate, so the host wakes once per 8 toke",
+      "signature": "graph:decode_step:batch|kernel:step_state_advance:fuse|memory:kv_pages:cache|runtime:output_path:overlap",
+      "mechanism": "Each replay still costs a host round trip plus Python; at 2.33 ms wall vs 1.1 ms device, roughly half the step is that round trip. An 8-step unroll divides the per-step host cost by 8 while the device work is unchanged, converting the loop from launch-bound to memory-bound.",
+      "target_bottleneck": "engine_step host stall and per-replay launch latency (1.23 us/kernel replayed, ~0.72 ms host per step)",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "sampling": "greedy",
+        "max_new_tokens": "10000",
+        "fast_path_batch": "1",
+        "engine": "vllm-0.30.0",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics unchanged: the unrolled steps are the identical kernel sequence repeated, no reassociation introduced",
+        "guard: unroll only when batch==1, ignore_eos is irrelevant because tokens past a stop are discarded, and the reserved page lookahead succeeded; otherwise one-step graph, otherwise eager",
+        "EOS/stop correctness: tokens generated after the stop index inside an unroll are computed but discarded before being emitted, so the visible output is identical",
+        "no speculative acceptance or approximation -- every emitted token is the exact argmax of the exact forward"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "2ac9d0fa822f9b22-4f2811c4f83cf1c4-0",
+          "ratio": 1.251959709918215,
+          "score": 1.2290008376182695,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "3737532ecc56",
+      "title": "Port recipe 326ef7bdd467 (collapse the vLLM EngineCore process boundary and run the core in-process) from the t1 lineage, deleting the per-step ZMQ round trip a",
+      "signature": "memory:shared_state:cache|runtime:enginecore:eliminate|runtime:request_path:reorder|scheduler:output_queue:eliminate",
+      "mechanism": "0.72 ms of host time per step is two orders above the launch cost of the kernels it issues, so it is structural, not instruction count: vLLM v1 crosses a process boundary with serialisation in both directions plus a queue hop before outputs return. With tensor_parallel_size 1 and batch 1 there is nothing the separate process buys, so the boundary is pure cost. The t1 lineage measured x1.03 for this; here it is combined with a host-stall term of 53%.",
+      "target_bottleneck": "engine_step host stall: inter-process serialisation and queue hops per decode step",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0",
+        "tensor_parallel_size": "1",
+        "device": "cuda:0",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "numerics unchanged: no kernel, reduction or dtype is touched; only where the step loop runs changes",
+        "guard: in-process mode is selected only when tensor_parallel_size==1 and a single engine client is attached; multi-process is still constructed for tp>1 or multiple clients",
+        "all four off-spec scenarios run through the same in-process core, so none loses correctness coverage",
+        "request/response semantics (including abort and stop handling) preserved exactly"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "2ac9d0fa822f9b22-a522ccc3bc851bee-0",
+          "ratio": 1.0605640729987862,
+          "score": 1.041115080411413,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "cf9108b8931a",
+      "title": "Attack the allocator and page-table term: give the declared single-sequence case a contiguous, pre-reserved KV region for max_model_len so there is no paged ind",
+      "signature": "graph:decode_step:capture|kernel:paged_attention:vectorize|memory:kv_cache:pack|scheduler:block_manager:eliminate",
+      "mechanism": "Paging exists to share memory across many sequences; with batch 1 on a 184 GB device, reserving 412 MB contiguously for the whole 32k context is trivially affordable and removes both the per-step block-table bookkeeping on the host and the pointer-chase in the attention kernel, turning a gather into a stream. It also removes the main reason the decode graph must be re-captured per page-count bucket.",
+      "target_bottleneck": "KV indirection cost (gather path measures 184.5 GB/s, 3% of copy) plus per-step block-table maintenance in the scheduler",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "max_model_len": "32768",
+        "device": "cuda:0",
+        "fast_path_batch": "1",
+        "tensor_parallel_size": "1",
+        "memory": "184.3 GB"
+      },
+      "invariants": [
+        "numerics unchanged: identical K/V values read in identical order, only the addressing changes",
+        "guard: the reserved path is taken only when batch==1 and the reservation succeeded at init; batch>1 (off_batch4, off_wide, off_noeos) keeps the stock paged allocator, which is left fully intact",
+        "the reservation is sized from max_model_len (32768), not max_prompt_len (22000), so off_ultralong fits",
+        "prefill writes the same contiguous layout, so no path mixes layouts"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "2ac9d0fa822f9b22-cf9108b8931a4dbd-0",
+          "ratio": 1.0397245506885198,
+          "score": 1.0206577205043956,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "5adf00d3c865",
+      "title": "Leave host stall alone and take the small-kernel tax: fuse the 106 sub-2.5 us kernels per step (48 rms-norm, 24 silu, 24 elementwise, bias epilogues) into one T",
+      "signature": "kernel:gemm_epilogue:fuse|kernel:layer_epilogue:fuse",
+      "mechanism": "Hidden size is 896 and the per-layer activation is 1792 bytes, so every one of these kernels is pure launch and tail overhead rather than bytes: at 1.3-2.7 us each they are paying for being a kernel. Folding both rms-norms, the SiLU-gate, the residual add and the bias epilogue of a layer into a single kernel that reads the activation once reduces 106 launches to 24 and removes the redundant activation round trips between them.",
+      "target_bottleneck": "kernel inefficiency / small-kernel tax: 106 kernels/step under 2.5 us costing 186 us/step, 17% of device time",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B",
+        "batch_sizes": "[1]",
+        "dtype": "bfloat16",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics unchanged: rms-norm reduction stays in fp32 with the same sequential order over 896 elements, SiLU evaluated in fp32, outputs rounded to bf16 at the same points as the reference",
+        "guard: fused epilogue fires for hidden==896 and ffn==4864; any other shape falls back to the unfused kernels",
+        "no atomics and a fixed reduction order inside the norm, so results reproduce run to run"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "832a6cac3492e036-5adf00d3c865019f-2",
+          "ratio": 1.0327269733263122,
+          "score": 1.4066226870095555,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "9745ae6d4d8d",
+      "title": "Branch from the pre-prefill-fusion ancestor and take the attention-and-KV route the lineage dropped after cf9108b8931a's 1.02x: one fused attention+KV-append ke",
+      "signature": "kernel:attention:cache|kernel:attention:fuse|memory:kv_cache:reorder",
+      "mechanism": "The incumbent branch may be at a local optimum: it reduced host time to near zero (steady wall 1.04 ms vs device 1.08 ms) so further host work pays nothing, and its off_ultralong leg is only 1.137x -- exactly the regime where attention dominates. Taking the other route from the contiguous-KV ancestor, a single kernel per layer writes the new K/V into their affine slots and immediately attends over the whole contiguous history with a split-KV grid that fills 152 SMs, with an L2 policy that keeps the recent positions resident across the 24 layers.",
+      "target_bottleneck": "attention and KV path: fmha 167 us/step plus reshape_and_cache 56 us/step, a 223 us/step term the incumbent branch never touched because it went to prefill and then host stall",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "model": "Qwen2.5-0.5B",
+        "max_model_len": "32768",
+        "dtype": "bfloat16",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics: the split-KV combine is a fixed-order fp32 reassociation of the same softmax-weighted sum, ~1e-6 relative, inside the 1e-4 budget; no atomics, so it reproduces run to run",
+        "guard: fires for head_dim 64, 2 kv heads, batch 1 and a contiguous arena; anything else uses fmhaSm100 plus reshape_and_cache, both retained",
+        "the newly appended K/V are visible to the attention in the same kernel via a block-level barrier, not a cross-CTA race: the appending CTA is the one that reads position t"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "832a6cac3492e036-9745ae6d4d8d0e10-2",
+          "ratio": 1.0379527261726935,
+          "score": 1.4137404080532394,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "02f8a4544b61",
+      "title": "Port recipe 5adf00d3c865 (fuse the sub-2.5 us elementwise kernels into one Triton kernel per layer, 1.03x on the sibling branch) into this branch, whose profile",
+      "signature": "graph:decode_graph:recapture|kernel:bias_epilogues:fuse|kernel:layer_elementwise:fuse",
+      "mechanism": "The per-layer activation is 896 elements, 1792 bytes; a kernel moving 1792 bytes in 2.9 us is paying entirely for being a kernel. The recipe was proven on the sibling branch of this same lineage and target for 1.03x, and the precondition that made it pay there, a hidden size too small for any elementwise kernel to be byte-bound, is a property of the model rather than of the branch, so it holds here unchanged. This branch never received it because it forked to the attention route.",
+      "target_bottleneck": "small-kernel tax on this branch: 81 kernels/step under 2.5 us costing 148 us/step (14% of device time), of which _fused_add_rms_norm is 139 us over 48 calls",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "hidden": "896",
+        "ffn": "4864",
+        "layers": "24",
+        "dtype": "bfloat16",
+        "accumulate": "fp32",
+        "activation": "silu"
+      },
+      "invariants": [
+        "numerics unchanged: RMS-norm sums stay in fp32 over the same 896 elements in the same sequential order, residual adds keep their current order, silu is computed identically",
+        "guard: the fused kernel is compiled for hidden 896 / ffn 4864; any other shape runs the unfused chain",
+        "no reduction is split, so there is no new reassociation at all in this change"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "189c9a57fc564d18-02f8a4544b6139ff-3",
+          "ratio": 1.0455501755691377,
+          "score": 1.4781365318492488,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "582ca890791d",
+      "title": "Repair off_ultralong by sizing the KV arena and all guards to prompt plus max_new_tokens (32000+10000) instead of max_model_len, since a 32000-token prompt gene",
+      "signature": "graph:decode_graph:preallocate|memory:kv_arena:preallocate|scheduler:length_guard:reorder",
+      "mechanism": "Every arena and bucket in the lineage is sized from a context limit of 32768, but the scenario draws 100-10000 new tokens on top of a prompt that off_ultralong pushes to 32000. A sequence that starts inside the arena and grows past it either triggers a mid-generation fallback or a reallocation, which is exactly the shape of a leg that is only 1.142x while the declared leg is 1.414x. Reserving 48k tokens of KV costs 604 MB on a 184 GB device and makes the whole generation stay on the specialised path.",
+      "target_bottleneck": "off_ultralong worst off-spec leg at 1.142x: total context can reach 42000 tokens, above the 32768 the specialised arena and graph buckets are sized for",
+      "preconditions": {
+        "off_spec_case": "off_ultralong",
+        "prompt_range": "24000-32000",
+        "max_new_tokens": "10000",
+        "max_model_len": "32768",
+        "batch_sizes": "[1]",
+        "kv_layout": "contiguous_single_sequence"
+      },
+      "invariants": [
+        "numerics unchanged: arena size and guard thresholds are capacity decisions, not arithmetic",
+        "the admission guard is kept and strengthened, not removed: it now tests prompt_len + max_new_tokens against real arena capacity and routes to the general paged path when it fails, which still protects every shape the old 32768 test protected",
+        "the general paged path remains reachable and is exercised by a test with a deliberately oversized request"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "189c9a57fc564d18-582ca890791df517-3",
+          "ratio": 1.0105509436849425,
+          "score": 1.4286567034837367,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "5236ff2ad476",
+      "title": "Issue the four per-layer GEMVs (qkv, o, gate_up, down) from one persistent kernel that reads the layer's activation once and walks the layer's 29.8 MB of weight",
+      "signature": "kernel:l2_policy:annotate|kernel:layer_linear_chain:fuse|memory:weight_layout:repack",
+      "mechanism": "Each of the 96 GEMV launches costs 1.23 us of replay latency and re-enters a cold scheduler; laid out in execution order, a layer's four weight matrices are one 29.8 MB contiguous stream. A persistent kernel with grid-wide barriers between the dependent GEMVs keeps the activation in shared memory, issues one long sequential read per layer instead of four scattered ones, and marks it evict_first so it does not displace the activation. The current 627 GB/s of the 4562 GB/s GEMV ceiling is a layout-and-issue number, which is exactly what this changes.",
+      "target_bottleneck": "engine_step / kernel inefficiency: 454 us/step across 96 nvjet GEMV launches at 4.5-5.1 us each",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "fast_path_batch": 1,
+        "dtype": "bfloat16",
+        "device": "cuda:0",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "each GEMV keeps its own fixed fp32 reduction tree; repacking is pure data movement and changes no value",
+        "guard: cooperative launch path requires batch 1 and the declared layer shape; otherwise the four cuBLASLt calls run as today",
+        "weights are repacked once at load, verified bitwise against the original tensors"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "cf842a206052154b-5236ff2ad4763fdf-4",
+          "ratio": 1.0447404589275646,
+          "score": 1.5442690386417828,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "0eba58375004",
+      "title": "Take the host runtime policy nobody has touched: spin-wait synchronisation, thread pinning on the 8 granted Neoverse cores and a raised device connection count,",
+      "signature": "runtime:cuda_context:reorder|runtime:event_sync:overlap|runtime:host_threads:reorder",
+      "mechanism": "A blocking synchronisation costs an OS context switch and an interrupt wakeup, typically 20-50 us on a shared ARM core, which is two orders above the 1.23 us it takes to replay a kernel. Spin-waiting on a mapped pinned-host flag turns that into a cache-line poll, and pinning the engine thread stops the scheduler from migrating it away from its warm cache mid-step. This is a pure runtime-configuration change with no device code, so it is cheap to test and independent of every kernel hypothesis in this brood.",
+      "target_bottleneck": "host stall | per-step host-device handshake latency on an 8-core Neoverse-V2 cgroup",
+      "preconditions": {
+        "device": "cuda:0",
+        "host_cpus": "8",
+        "engine": "vllm-0.30.0",
+        "batch_sizes": "[1]",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics unchanged: no kernel, no layout and no arithmetic is touched",
+        "guard: spin policy is applied only when the cgroup grants more cores than the engine needs (>=4); otherwise the default blocking policy is kept",
+        "deterministic by construction: synchronisation policy cannot change computed values"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "0d703c49ac333555-0eba583750048873-5",
+          "ratio": 1.0702842825211187,
+          "score": 1.6528068800422981,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "4023b2b39765",
+      "title": "Delete the autotune search space that the persistent-kernel generation added: every decode shape is static, so pin one config per kernel and remove the tuning m",
+      "signature": "graph:unused_buckets:delete|runtime:triton_autotune:delete|runtime:warmup:delete",
+      "mechanism": "Autotune exists to pick a config for shapes not known in advance; here every decode shape is fixed by the static facts (batch 1, hidden 896, ffn 4864, 24 layers), so the search runs once per process to rediscover the same answer. Recording the winner and pinning it as a compile-time constant removes the benchmark loop from load, and as a side effect removes one source of run-to-run variation, since a different run can otherwise select a different config under different occupancy.",
+      "target_bottleneck": "load_s | 30.2 s, up from 27.1-27.6 s before the persistent kernel landed, with autotune the new term",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "hidden": "896",
+        "ffn": "4864",
+        "layers": "24",
+        "head_dim": "64",
+        "device": "cuda:0",
+        "model": "Qwen2.5-0.5B"
+      },
+      "invariants": [
+        "numerics unchanged: the pinned config is the one already selected, so the generated code is identical",
+        "device time must not change; this is a load-time deletion only",
+        "guard: if a requested shape does not match a pinned entry, the kernel falls back to a single safe default config rather than to an untested path",
+        "deleted buckets are only those no graded scenario enters, and the general path still serves any shape whose bucket is gone"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "0d703c49ac333555-4023b2b397656782-5",
+          "ratio": 1.0351189672886851,
+          "score": 1.5985021724947728,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b05c7ba113e7",
+      "title": "Leave the GEMV path alone and take the attention term: store K and V as two separate contiguous per-layer planes, 128B aligned and head-major, so decode attenti",
+      "signature": "kernel:decode_attention:vectorize|kernel:kv_append:fuse|memory:kv_cache:reorder",
+      "mechanism": "This target measures 6697 GB/s for a contiguous copy, 433 GB/s for stride-16 and 184 GB/s for a gather; a paged, interleaved KV layout puts decode attention on the second or third of those curves. At 32k context the step reads 402 MB of KV, which is 88 us at the GEMV ceiling against a measured 167 us. The fix proposed here is layout and issue, not parallelism: the earlier split-K-across-152-SMs attempt regressed, so this candidate explicitly does not change the decomposition, only how the bytes are addressed and how many CTAs must each fetch them.",
+      "target_bottleneck": "engine_step | fmhaSm100f decode attention, 167 us/step, the largest single kernel in the profile",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "max_model_len": "32768",
+        "kv_heads": "2",
+        "head_dim": "64",
+        "layers": "24",
+        "dtype": "bfloat16",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "numerics unchanged: the online-softmax accumulation stays fp32 and the per-tile combine order is fixed by tile index, not by arrival order",
+        "no atomics in the softmax combine, so the result is reproducible run to run",
+        "guard: the contiguous plane layout is used only when batch==1 and total context <= the reserved arena; batch>1 or overflow falls back to the paged flashinfer path",
+        "TMA out-of-bounds zero fill is used only for the ragged tail of a tile and contributes exact zeros"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "0d703c49ac333555-b05c7ba113e7ced3-5",
+          "ratio": 1.0525382452404572,
+          "score": 1.6254022241111898,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "fe8de3ebbb01",
+      "title": "Fold the 48 _fused_add_rms_norm calls per step (116 us for 1792 bytes of real work each) into the persistent kernel's prologue and epilogue so no layer normalis",
+      "signature": "graph:decode_step_graph:cache|kernel:residual:fuse|kernel:rms_norm:fuse",
+      "mechanism": "Each rms-norm touches 896 bf16 elements, 1792 bytes, in 2.4 us; at the measured copy rate those bytes are under 0.001 us, so the kernel is 100% overhead. Because the persistent GEMV kernel already holds the activation that the norm consumes and produces, the norm becomes a single-CTA fp32 tree reduction in the prologue plus a broadcast, removing 48 launches and two HBM round trips per layer. The 896-element reduction fits one CTA, so the reduction order is fixed and needs no cross-CTA combine.",
+      "target_bottleneck": "engine_step | small-kernel tax: 48 rms-norm launches per step at 2.4 us each",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "hidden": "896",
+        "layers": "24",
+        "dtype": "bfloat16",
+        "model": "Qwen2.5-0.5B",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "numerics unchanged: the rms reduction stays fp32 over the same 896 values in a fixed tree order, matching the reference to well inside 1e-4 relative",
+        "no atomics, so bit-identical run to run",
+        "guard: fused path requires hidden==896 and batch==1; other shapes keep calling the standalone _fused_add_rms_norm_kernel",
+        "the broadcast of the computed scale uses shared memory within one cluster, not a global reduction"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "0d703c49ac333555-fe8de3ebbb01e1c7-5",
+          "ratio": 1.0788294555345597,
+          "score": 1.6660029261567924,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "337e0c859ffd",
+      "title": "Overlap the two halves of a decode layer that use disjoint resources: run fmha (which occupies ~14 CTAs of 152 SMs) concurrently with the next layer's weight-st",
+      "signature": "graph:decode_graph:overlap|kernel:persistent_layer_kernel:partition",
+      "mechanism": "Batch-1 attention has only 14 q heads of parallelism, so during its 162 us most of the device is idle while the next layer's 29.8 MB of weights sit unread. The dependency chain allows the next layer's qkv GEMV to start only after this layer's output projection, but the weight *fetch* has no data dependency at all; issuing it concurrently converts attention time into weight-stream time. Previous attempts split attention itself across SMs, which added a combine; this adds no combine.",
+      "target_bottleneck": "kernel inefficiency | fmha decode attention 162 us/step at batch-1 occupancy, running serially against a weight stream that leaves the attention SMs idle",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "fast_path_batch": "1",
+        "device": "cuda:0 sm100 152 SMs",
+        "q_heads": "14",
+        "kv_heads": "2"
+      },
+      "invariants": [
+        "only the weight *load* is hoisted across the dependency; no arithmetic is reordered, so accumulation order is identical",
+        "event edges in the captured graph make the ordering deterministic; no reliance on stream scheduling luck",
+        "guard: dual-stream path requires batch==1; other batches keep the single-stream graph"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "a712bd2844f5a2b3-337e0c859ffdac26-6",
+          "ratio": 1.0118659400175476,
+          "score": 1.6857716169476276,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "696c6f7b3f2d",
+      "title": "Collapse the sequence-length graph buckets into one length-independent decode graph by making context length a device-side scalar that the attention kernel read",
+      "signature": "graph:decode_graph:prune|kernel:decode_attention:reorder",
+      "mechanism": "A batch-1 decode step has fixed tensor shapes for every operand except the K/V extent, and that extent is a loop bound, not a shape. Reading it from device memory lets one captured graph serve every context length from 10 to 42000, deleting the bucket table, the per-bucket capture at load, and the bucket-selection branch that fires differently for declared versus ultralong requests.",
+      "target_bottleneck": "accreted special case | a family of CUDA-graph buckets keyed on sequence length, each costing capture time, memory and an untested selection branch, where the decode step's shape does not actually depend on length",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "max_model_len": "32768",
+        "max_new_tokens": "10000",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "proof it was not load-bearing: declared, off_ultralong and off_noeos must all run on the single graph with identical output to the bucketed engine",
+        "the length guard that checks the reservation covers prompt + max_new_tokens is kept; only the capture bucketing is deleted",
+        "CTAs beyond the live context exit before touching memory, so no uninitialised K/V is read"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "a712bd2844f5a2b3-696c6f7b3f2d230a-6",
+          "ratio": 1.0155361813081796,
+          "score": 1.691886249677522,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ef4953ff78a2",
+      "title": "Leave steady decode alone and take the non-steady host time instead: steady wall (0.74 ms) is already below device (0.881 ms), so the 389 ms host stall lives in",
+      "signature": "runtime:request_admission:cache|runtime:request_finish:reorder|scheduler:prefill_decode_handoff:overlap",
+      "mechanism": "device_busy_frac is 0.516 over the whole run while steady_busy_frac is 1.19; the difference is wall time where no kernel is resident and no decode step is pending. That is prefill setup, the first-token path and teardown. Removing per-request object construction and the synchronising handoff converts that dead wall into overlapped work without touching the decode loop that previous host-stall attempts broke.",
+      "target_bottleneck": "host stall 389.5 ms (46% of wall) concentrated outside the steady decode loop, where steady_busy_frac 1.19 proves the loop is device-bound",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0",
+        "max_new_tokens": "10000",
+        "sampling": "greedy",
+        "ignore_eos": "False"
+      },
+      "invariants": [
+        "token stream and stop conditions unchanged: EOS is still evaluated for every token because ignore_eos is False",
+        "deferred KV free must still happen before the next request can over-allocate; guard asserts free-before-admit",
+        "numerics untouched: this is host-side scheduling only"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t1",
+          "run": "t1-bf16-qwen05",
+          "case_id": "a712bd2844f5a2b3-ef4953ff78a22a33-6",
+          "ratio": 1.0374912531611353,
+          "score": 1.728463463628529,
+          "delivered": null,
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "68425035afed",
+      "title": "Port recipe 0eba58375004: set host runtime policy \u2014 spin-wait synchronisation, thread pinning on the 8 granted Neoverse cores, and a raised device connection co",
+      "signature": "runtime:cuda_sync_policy:tune|runtime:driver:configure|runtime:thread_affinity:pin",
+      "mechanism": "Proven at x1.07 on the t1 lineage of this target. A blocking synchronisation costs an OS context switch plus an interrupt wakeup, typically 20-50 us on a shared ARM core, which is more than an order above the 1.24 us it takes to replay a kernel from a graph. Spin-waiting on a mapped pinned-host flag turns that into a cache-line poll, and pinning keeps the step loop off cores the tokenizer is using.",
+      "target_bottleneck": "host stall from blocking synchronisation and scheduler migration on a cgroup-limited ARM host",
+      "preconditions": {
+        "host": "Neoverse-V2, 8 CPUs",
+        "device": "cuda:0",
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0"
+      },
+      "invariants": [
+        "numerics unchanged: this is host scheduling policy only, no tensor operation is touched",
+        "guard: spin policy applied only when the cgroup grants at least 4 CPUs and the process owns its cores; otherwise the default blocking sync remains",
+        "applies uniformly to scored and off-spec requests, so no path-specific behaviour is introduced"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "t2-bf16-qwen05",
+          "case_id": "18826c196413e5f1-68425035afed316f-0",
+          "ratio": 1.0277198668939806,
+          "score": 1.6525251967041088,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "threads"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "71e64ee92526",
+      "title": "Attack prefill, the 118.46 ms half of the floor every generation has ignored: run it as a handful of large bf16 tensor-core GEMMs with fp32 accumulation under o",
+      "signature": "graph:prefill_graph:capture|kernel:prefill_gemm:retile|memory:prefill_weights:stage",
+      "mechanism": "Prefill is compute-bound and is 48% of the analytical floor, but the profile shows decode-shaped nvjet tiles (64x8, 8x64) with split-K, which run at a small fraction of the 1558 TFLOP/s bf16 rate. Large M-dimension tiles with TMA-staged weights turn prefill into a few big GEMMs whose arithmetic intensity actually reaches tensor-core rates, shrinking the largest untouched floor term.",
+      "target_bottleneck": "prefill compute (118.46 ms of the 244.68 ms floor)",
+      "preconditions": {
+        "min_prompt_len": "10",
+        "max_prompt_len": "22000",
+        "batch_sizes": "[1]",
+        "dtype": "bfloat16",
+        "device": "cuda:0",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "numerics: weights are already bf16, so bf16 MMA with fp32 accumulation is the reference arithmetic; accumulation order is fixed by a deterministic tile schedule with split-K disabled",
+        "guard: prefill fast path requires batch==1 and prompt_len <= 32768; longer or multi-sequence prefill falls back to the chunked general path",
+        "padding to a bucket is masked so padded positions contribute exactly zero and never enter a reduction"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "t2-bf16-qwen05",
+          "case_id": "18826c196413e5f1-71e64ee9252670ca-0",
+          "ratio": 1.0115385286862437,
+          "score": 1.6265063661199621,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "b92b9dcddea9",
+      "title": "Port recipe 4f2811c4f83c: capture N=8 consecutive decode steps in one CUDA graph with on-device position/slot increment and an on-device stop predicate, so the ",
+      "signature": "graph:decode_step_graph:unroll|memory:token_buffer:preallocate|runtime:step_loop:batch",
+      "mechanism": "Proven at x1.25 on a sibling lineage of this same model and device, where each replay still cost a host round trip plus Python. The precondition that made it pay there holds here and is stronger: this candidate shows 269.8 ms of host stall against 43% device busy, and the recipe divides the per-step host cost by 8 while leaving device work unchanged.",
+      "target_bottleneck": "host stall, 269.8 ms of 720.2 ms, at ~0.06 ms/token of launch and round-trip cost",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "sampling": "greedy",
+        "ignore_eos": "False",
+        "max_new_tokens": "10000",
+        "fast_path_batch": "1",
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "numerics unchanged: the 8 unrolled steps are the same kernels in the same order with the same inputs",
+        "guard: unrolled graph requires batch==1, greedy, at least 8 steps of headroom under max_new_tokens and enough KV arena for 8 more tokens; otherwise the single-step graph or the eager path runs",
+        "exactness at the boundary: the device stop predicate records the index of the first EOS and the host truncates there, so tokens computed after a stop are discarded and never delivered"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "t2-bf16-qwen05",
+          "case_id": "18826c196413e5f1-b92b9dcddea91b69-0",
+          "ratio": 1.0225901086723428,
+          "score": 1.6442767868140904,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "3c55df19c158",
+      "title": "Hide HBM latency between layers by issuing cp.async.bulk.prefetch.L2 for layer i+1's 30 MB of weights from inside layer i's kernels, without changing a single w",
+      "signature": "graph:layer_pipeline:reorder|kernel:weight_prefetch:prefetch|memory:l2_policy:tune",
+      "mechanism": "A layer's 29.8 MB fits comfortably in the 129.2 MB L2; the whole model does not. Because the layer sequence is fixed and graph-captured, the address of every byte layer i+1 needs is known while layer i runs. prefetch.L2 has no completion mechanism, consumes no shared memory and needs no barrier, so it can be fired from inside existing kernels with no restructuring - unlike the full TMA arena repack, which changed every layout and regressed to 1.60x. Pairing it with an eviction policy that marks streamed weights evict_first keeps the prefetched tiles from being displaced by the activations they",
+      "target_bottleneck": "weight streaming bandwidth: 561 GB/s achieved of 4569 GB/s sustainable (12%)",
+      "preconditions": {
+        "device": "NVIDIA GB200, sm 10.0, L2 129.2 MB",
+        "features": "TMA/bulk-async True",
+        "model": "494M params bf16, 24 layers, ~29.8 MB of weights per layer",
+        "batch_sizes": "[1]",
+        "dtype": "bfloat16"
+      },
+      "invariants": [
+        "numerics unchanged: prefetch is a pure cache hint with no architectural effect on values",
+        "guard: prefetch issue is compiled behind a sm_100 check; on any other arch the instruction is omitted",
+        "no layout change, so every existing guard and fallback path is untouched and off-spec behaviour is identical except in timing",
+        "L2 policy is set per-stream and reset after the decode region"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t2",
+          "run": "t2-bf16-qwen05",
+          "case_id": "89d20ce82e26e7c4-3c55df19c158f01b-4",
+          "ratio": 1.0102714131188804,
+          "score": 1.6694989656888157,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "07035fad4782",
+      "title": "Repair the correctness exposure on off_noeos (and the offspec_mad 0.033 signal): gate the stripped greedy fast path and its device-side EOS-stop predicate behin",
+      "signature": "runtime:sampling_path_guard:guard",
+      "mechanism": "The stripped sampler assumes greedy with EOS honored; off_noeos sends temperature 0.0 with ignore_eos True. A single exact predicate at admission routes such requests to the general path, removing silent misbehaviour at negligible steady-state cost.",
+      "target_bottleneck": "correctness risk on off-spec sampling modes, priced above speed",
+      "preconditions": {
+        "sampling": "greedy",
+        "ignore_eos": "False",
+        "engine": "vllm-0.30.0"
+      },
+      "invariants": [
+        "the guard is strengthened, not removed: it still protects the fast path from every non-greedy mode and is the reason the fast sampler can stay minimal",
+        "device argmax keeps a fixed lowest-index tie-break for determinism",
+        "declared-workload numerics unchanged: greedy requests take the identical fast path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05",
+          "case_id": "923c86c844f42510-07035fad47822b5e-0",
+          "ratio": 1.0579336193808098,
+          "score": 1.6461199381753626,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "0f33755041aa",
+      "title": "Rebuild the persistent kernel's load path as a 3-stage double-buffered smem pipeline: one elected lane issues whole-stage cp.async.bulk copies tied to a single ",
+      "signature": "kernel:persistent_loader:pipeline|kernel:proxy_fence:reorder",
+      "mechanism": "531 GB/s is an issue-structure problem, not a bytes problem: today's loads serialise against compute and are split finer than the CUDA guide recommends. Stage pipelining with few, large bulk copies per the guide's rule pushes the achieved rate toward the 4598 GB/s GEMV ceiling.",
+      "target_bottleneck": "kernel inefficiency: load-issue structure (streaming rate, not bytes)",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0",
+        "dtype": "bfloat16",
+        "fast_path_batch": 1
+      },
+      "invariants": [
+        "shape guard unchanged; non-batch-1 falls back to cuBLAS",
+        "loads only: numerics unchanged",
+        "every expect_tx count is the exact summed byte count of the copies tied to that barrier, mbarrier 8B-aligned and CTA-local"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05",
+          "case_id": "923c86c844f42510-0f33755041aa7890-0",
+          "ratio": 1.0255463178245552,
+          "score": 1.5957260553657284,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "edf424f400b8",
+      "title": "Port recipe fe8de3ebbb01 (x1.08 on this model and device): fold the 48 _fused_add_rms_norm calls per step (116 us/step for 1792 bytes of real work each) into th",
+      "signature": "kernel:rms_norm:fuse",
+      "mechanism": "Each rms-norm kernel moves 1792 bytes \u2014 under 0.001 us at copy rate \u2014 in 2.4 us: pure kernel-count overhead. The persistent kernels already hold the activations in registers or smem, so the norm is nearly free there.",
+      "target_bottleneck": "rms-norm kernel overhead: 116 us/step at ~100% fixed cost",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0",
+        "fast_path_batch": 1,
+        "hidden_size": 896
+      },
+      "invariants": [
+        "fp32 accumulation, same epsilon, and reduction tree order deliberately matched to the standalone kernel so the result is bitwise identical",
+        "guard: the general path keeps the standalone kernel; the fold applies only on the persistent-kernel route",
+        "norm outputs checkpointed at the same points so a mid-step fallback sees identical state"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05",
+          "case_id": "923c86c844f42510-edf424f400b886a3-0",
+          "ratio": 1.0639533215785106,
+          "score": 1.6554864538319056,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "481a2f8d8198",
+      "title": "Remove the dead persistent-megakernel branch (the 1.43x backtrack that regressed) and its graph-capture scaffolding from the tree, keeping the vspec-kernels-plu",
+      "signature": "runtime:persistent_megakernel_path:delete|scheduler:megakernel_admission_guard:delete",
+      "mechanism": "The megakernel branch measured 1.43x against the incumbent's 1.66x and regressed on every off-spec leg too (1.46x); it is strictly dominated. Deleting it removes its admission guard from the per-step predicate evaluation and eliminates a divergent code path that future mutations would otherwise have to keep compiling, guarding and profiling around.",
+      "target_bottleneck": "code accretion: a regressed megakernel path and its guards still exist, never fire on the scored path, and nothing re-tests them",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0"
+      },
+      "invariants": [
+        "scored b1_chat and all off-spec legs take exactly the code they took before (the megakernel path was unreachable on them); quality numbers must be identical",
+        "the vspec+graph path's own guards are untouched",
+        "load_s may drop slightly from compiling less"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05",
+          "case_id": "505b7bbb5af052ca-30e4e2fde7497331-1",
+          "ratio": 1.0161519534430363,
+          "score": 1.6822257939597758,
+          "delivered": [],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "61585df7f034",
+      "title": "Deepen the norm-folding win by absorbing the 24 _vspec_qkv_rope_kernel launches (127 us/step) into the qkv projection GEMV's epilogue, computing rope on registe",
+      "signature": "graph:decode_step_graph:re_capture|kernel:vspec_qkv_rope_kernel:fuse",
+      "mechanism": "The qkv GEMV already holds the 896-wide activation and the head projection in registers; rope is a two-multiply complex rotate per head_dim pair, so executing it in the epilogue removes 24 launches whose 5.3 us/call is dominated by kernel-fixed cost, and the K/V write lands in the page the attention kernel will read.",
+      "target_bottleneck": "kernel inefficiency: standalone vspec rope kernel count inside the persistent decode path (127 us/step, 24 calls)",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "fast_path_batch": 1,
+        "sampling": "greedy",
+        "ignore_eos": "False",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "rope arithmetic order identical to the standalone kernel (same theta powers, same two-call complex-multiply order) so bits are unchanged",
+        "batch!=1 or prompt-phase requests fall back to the standalone rope kernel on the general path",
+        "re-captured graph guarded by the same shape guard as the incumbent"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05",
+          "case_id": "505b7bbb5af052ca-ba4656ecab0b4c65-1",
+          "ratio": 1.0635346902079539,
+          "score": 1.76066727281958,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "56624966001b",
+      "title": "Give the latency-bound small GEMVs (qkv 49 MB at 412 GB/s, o_proj 38 MB) a cluster-wide K-split: 8-CTA thread-block clusters each covering a K slice, combining ",
+      "signature": "kernel:cluster_barrier:synchronize|kernel:o_proj_gemv:parallelize|kernel:qkv_gemv:parallelize",
+      "mechanism": "A 2 MB weight read spread over 152 SMs is 13 KB per SM, a few hundred cycles of loads, yet the kernel takes 5.3 us (about 9000 cycles): it is latency-bound, not bandwidth-bound, because too few loads are in flight. Splitting K across a cluster multiplies outstanding loads by the cluster size while keeping the reduction on-chip through DSMEM, so no partials touch HBM and no extra kernel is needed.",
+      "target_bottleneck": "engine_step / memory-level parallelism in the small per-layer matrices (120 us + 104 us per step for 87 MB of weights)",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "device": "cuda:0",
+        "sm_count": "152",
+        "thread_block_clusters": "true",
+        "hidden_size": "896",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "partials are combined in fixed CTA-rank order with no atomics, so the sum is deterministic run to run",
+        "fp32 accumulation retained; only the association of the K sum changes, which must be re-measured against the quality budget",
+        "guard: cluster path is entered only when the device reports cluster support and K is a multiple of the cluster slice; otherwise the single-CTA kernel runs",
+        "rope is still applied in the epilogue exactly as today after the cluster reduction completes"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05-opus5",
+          "case_id": "ce988c7d4ba5cf4b-56624966001bd766-1",
+          "ratio": 1.03140473273015,
+          "score": 1.6822618004612333,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": [
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "768a682263ed",
+      "title": "Halve the attention byte term with int8 KV cache: per-token per-head scales in bf16, written at append time and dequantised in registers inside the decode atten",
+      "signature": "kernel:decode_attention:replace|kernel:kv_append:fuse|memory:kv_cache:quantize|runtime:quality_harness:validate",
+      "mechanism": "Tier 3 explicitly allows block-wise mixed-precision quantisation. KV is read once per step per token and never reused across steps at batch 1, so it is pure streamed bytes; halving its width halves the dominant term at long context and lowers the analytical floor for off_ultralong. Dequantising in registers costs two instructions per element against a load that is the bottleneck.",
+      "target_bottleneck": "KV bytes in attention: at long context the KV read (12288 B/token/step, about 390 MB at 32k) exceeds the 988 MB weight stream amortised over the step and dominates off_ultralong",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "max_model_len": "32768",
+        "max_prompt_len": "22000",
+        "max_new_tokens": "10000",
+        "kv_heads": "2",
+        "head_dim": "64",
+        "quality_budget_tier": "3"
+      },
+      "invariants": [
+        "scales are computed from the stored block only, with a fixed max-abs rule and no running statistics, so the same prompt yields the same cache bytes every run",
+        "accumulation stays fp32 with a fixed reduction order inside the attention kernel",
+        "guard: int8 KV is used only when the admission check passes (declared quality set measured and inside budget); a per-request flag can force bf16 KV, and all off-spec legs may run bf16 KV until they are separately measured",
+        "the reported speedup is published with quality_accuracy_drop and the per-task numbers that license it"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05-opus5",
+          "case_id": "ce988c7d4ba5cf4b-768a682263ed7fe9-1",
+          "ratio": 1.0174523818035297,
+          "score": 1.6595049657816463,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "114aa5ec474d",
+      "title": "Move the two remaining cuBLAS decode GEMVs (o_proj 104 us, down_proj 113 us plus 73 us splitKreduce) onto the vspec TMA-pipelined path with a fixed-order in-CTA",
+      "signature": "kernel:down_proj_gemv:replace|kernel:o_proj_gemv:replace|kernel:splitkreduce:delete|memory:weight_arena:reorder",
+      "mechanism": "o_proj (38 MB/step) and down_proj (209 MB/step) currently run as library GEMMs shaped for M>=8 with a global split-K pass; at M=1 the split-K writes partials to HBM and reads them back in a third kernel, so the step pays 2 extra launches and roughly 2x the bytes for down_proj. A vspec GEMV with TMA-staged weight tiles and a deterministic in-CTA tree reduction reads each weight byte once and writes the output once, folding 3 kernels into 2 and removing the HBM partial traffic.",
+      "target_bottleneck": "engine_step / kernel inefficiency: 290 us/step of the 891 us device step is nvjet+splitKreduce moving only 247 MB-equivalent of weights",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "model": "Qwen2.5-0.5B",
+        "device": "cuda:0",
+        "engine": "vllm-0.30.0",
+        "tensor_parallel_size": "1",
+        "fast_path_batch": "1"
+      },
+      "invariants": [
+        "reduction order is a compile-time-fixed binary tree over K with no atomics and no runtime-chosen split count, so results are bit-identical run to run",
+        "dtype of accumulation is fp32 as in the current vspec kernels",
+        "guard: kernel is entered only when M==1 and the weight arena pointer is 16B aligned; otherwise the existing cuBLAS call is made unchanged",
+        "off_batch4/off_wide/off_noeos continue to route to the general path or to the M>1 entry"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05-opus5",
+          "case_id": "ce988c7d4ba5cf4b-b936d30dbf796a03-1",
+          "ratio": 1.036874984531317,
+          "score": 1.691183996910389,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2587e97fecca",
+      "title": "Software-pipeline the decode across layers: each layer kernel issues cp.async.bulk.prefetch.L2 for the next layer's weight tiles before its own compute, so the ",
+      "signature": "memory:l2_policy:cache|memory:weight_prefetch:prefetch|runtime:layer_order:reorder",
+      "mechanism": "A batch-1 decode step walks a fully predictable 30 MB-per-layer weight sequence, yet each kernel discovers its weights cold. Prefetch.L2 needs no shared memory and no completion barrier, so the previous layer can pay the HBM latency on behalf of the next; the consuming kernel then reads from L2 at well above HBM rate, turning a latency-bound 5 us GEMV into a bandwidth-bound one.",
+      "target_bottleneck": "engine_step | load latency in the latency-bound small GEMVs (2 MB read taking 9000 cycles) rather than HBM bandwidth",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "layers": 24,
+        "dtype": "bfloat16",
+        "l2_bytes": "129.2 MB",
+        "features_tma": "true",
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "prefetch has no architectural side effect: it moves no data into registers or smem and cannot change any computed value",
+        "the layer order used for prefetch is the same static order the forward pass executes, verified by assertion at capture",
+        "runtime guard: prefetch is issued only when the layer index plus one is within range and the weight arena is the specialised contiguous one; otherwise no prefetch is issued and behaviour is unchanged"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05-opus5-v2",
+          "case_id": "74d0c2d443b808a7-2587e97fecca5aaa-0",
+          "ratio": 1.0295963427318895,
+          "score": 1.6925538865779586,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "6b4b6361bcc4",
+      "title": "Attack the host stall that is not in the decode loop: steady-state decode already runs at busy fraction 1.04 while the whole run sits at 0.50, so move request a",
+      "signature": "runtime:admission:cache|runtime:detokenizer:overlap|runtime:sync_policy:reorder|scheduler:output_queue:overlap",
+      "mechanism": "The attribution shows the device idle for half the wall clock while steady decode saturates it, which means the idle is concentrated in the per-request edges: tokenising a 22000-token prompt, allocating blocks, the first-token handoff, and per-token detokenisation that forces a device synchronise. Doing all of it on a separate pinned core one step behind the device removes it from the critical path without touching a single kernel.",
+      "target_bottleneck": "host stall 346.7 ms (43 percent of wall) occurring outside the steady decode loop, where steady_busy_frac is already 1.04",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0",
+        "host_cpus": 8,
+        "max_prompt_len": 22000,
+        "max_new_tokens": 10000,
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "no computation moves: the detokeniser consumes the same token ids in the same order and emits the same text",
+        "the output stream is still ordered and complete; the lagging thread is drained before the request is marked finished",
+        "runtime guard: if the pinned-buffer allocation or core pinning fails at startup, the engine uses the current synchronous path",
+        "spin-wait is bounded and falls back to a blocking wait after a threshold so an 8-core cgroup is never starved"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05-opus5-v2",
+          "case_id": "74d0c2d443b808a7-6b4b6361bcc44506-0",
+          "ratio": 1.0260592912192603,
+          "score": 1.6867393260203305,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "ca2282bb2ede",
+      "title": "Finish the decode-GEMV migration by folding the two remaining cuBLAS nvjet GEMVs and their global split-K reduce into one vspec cluster-K-split kernel per proje",
+      "signature": "kernel:down_proj_gemv:fuse|kernel:o_proj_gemv:fuse|kernel:split_k_reduce:remove|runtime:gemv_dispatch:reorder",
+      "mechanism": "At M=1 the library kernels are shaped for M>=8 and spill partial sums to HBM for a third kernel to re-read; a cluster-scoped K-split keeps every partial in distributed shared memory, so the step loses one kernel launch per layer per projection and 2x the partial traffic, and the epilogue hands the residual straight to the next norm instead of writing and re-reading the activation.",
+      "target_bottleneck": "engine_step | kernel inefficiency: o_proj 112 us + down_proj 104 us + splitKreduce 74 us = 290 us of the 891 us device step",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "fast_path_batch": 1,
+        "dtype": "bfloat16",
+        "hidden": 896,
+        "ffn": 4864,
+        "tensor_parallel_size": 1,
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "reduction order is fixed by CTA rank and lane index, never by arrival order, so the sum is bit-identical run to run",
+        "fp32 accumulation of bf16 products, matching the reference epilogue",
+        "runtime guard: M==1 and the two declared shapes and bf16 weights; any other shape, dtype or batch falls back to the existing cuBLAS call"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-bf16-qwen05-opus5-v2",
+          "case_id": "74d0c2d443b808a7-ca2282bb2ede1bd9-0",
+          "ratio": 1.0595042547651488,
+          "score": 1.7417195164956114,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "2571713b631c",
+      "title": "Finish the GEMV migration: replace the last two cuBLAS nvjet kernels (o_proj, down_proj) and their global splitKreduce with one vspec cluster-K-split kernel per",
+      "signature": "kernel:down_proj:replace|kernel:o_proj:replace|memory:weight_tiles:vectorize",
+      "mechanism": "At M=1 the library kernels are shaped for M>=8: they split K across CTAs, spill partials to HBM, then a third kernel reads them back. A cluster-scoped K-split keeps every partial in dsmem, so the step loses one kernel launch and two HBM round trips per projection and the 73 us splitKreduce disappears entirely.",
+      "target_bottleneck": "engine_step | 289 us/step in nvjet_sm100 TNT/TNN plus splitKreduce (33% of device time)",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "fast_path_batch": 1,
+        "hidden": "896",
+        "ffn": "4864",
+        "dtype": "bfloat16",
+        "tensor_parallel_size": "1"
+      },
+      "invariants": [
+        "fixed reduction order: CTA rank order inside the cluster defines the summation sequence, identical every replay, no atomics",
+        "fp32 accumulators with bf16 operands, matching the reference accumulation width",
+        "guard: M==1 and K divisible by the cluster K-slice; any other shape falls back to the cuBLAS call that exists today"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "276f41c2685e52a8-2571713b631cdaf7-0",
+          "ratio": 1.0928695469668461,
+          "score": 1.7244539500064424,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "643f05503afc",
+      "title": "Port recipe 0eba58375004: set the host runtime policy nobody in this lineage has touched \u2014 spin-wait synchronisation, pinning the launch thread on the 8 granted",
+      "signature": "runtime:driver_config:replace|runtime:sync_policy:replace|runtime:thread_affinity:reorder",
+      "mechanism": "Proven at x1.07 on the t1 lineage of this exact model and device. A blocking synchronisation costs an OS context switch and an interrupt wakeup, two orders above the replay cost of the kernels it is waiting on; on a cgroup-limited 8-core ARM host, thread migration also invalidates the launch thread's cache every time it is descheduled. Spin-waiting on mapped pinned memory makes the completion visible in nanoseconds.",
+      "target_bottleneck": "host stall | OS wakeup latency on every synchronisation, 20-50 us against a 1.19 us graph replay",
+      "preconditions": {
+        "host_cpus": "8",
+        "host_arch": "Neoverse-V2",
+        "device": "cuda:0",
+        "batch_sizes": "[1]",
+        "engine": "vllm-0.30.0"
+      },
+      "invariants": [
+        "no kernel, no float, no ordering change: numerics bit-identical",
+        "guard: spin-wait is enabled only on the decode path; prefill and load keep blocking sync so a long prefill does not burn a core for 118 ms",
+        "affinity is advisory \u2014 if the cgroup denies the pinning the engine runs exactly as today"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "276f41c2685e52a8-643f05503afcd74f-0",
+          "ratio": 1.043746972555831,
+          "score": 1.6469427614911583,
+          "delivered": [
+            "compiled_kernel",
+            "reduced_precision",
+            "threads"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "bddf7bb9f802",
+      "title": "Attack the host stall outside the decode loop: steady decode already runs at busy fraction 1.06 while the whole run sits at 0.55, so overlap tokenisation, block",
+      "signature": "memory:host_staging:cache|runtime:request_admission:overlap|scheduler:block_allocator:cache",
+      "mechanism": "The attribution shows the device idle for 45% of wall while steady decode saturates it, so the idle is concentrated in the per-request edges: tokenising a 22000-token prompt on a Neoverse core, allocating KV blocks, and building the first-step metadata. None of that depends on the previous request's device work, so it can run concurrently on a separate pinned thread.",
+      "target_bottleneck": "host stall | 300.2 ms of 751.2 ms wall, concentrated at request edges rather than in steady decode",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "max_prompt_len": "22000",
+        "host_cpus": "8",
+        "engine": "vllm-0.30.0",
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "no change to any kernel or to any float; purely host-side scheduling, so numerics are bit-identical",
+        "guard: the overlap thread only runs when the next request's prompt is already available; otherwise admission happens inline exactly as today",
+        "block pool allocation is deterministic in request order so the same run produces the same page table"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "276f41c2685e52a8-bddf7bb9f802274d-0",
+          "ratio": 1.0177611933112476,
+          "score": 1.605939441573711,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": [
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "038f91e35e50",
+      "title": "Collapse the three per-step scaffolding kernels (_vspec_pre_kernel, _vspec_post_tail_kernel, memcpy32_post) into the first and last layer kernels, deleting the ",
+      "signature": "graph:decode_graph:reorder|kernel:step_boundary:fuse|kernel:step_boundary:fuse|kernel:step_boundary:remove",
+      "mechanism": "A 32-byte memcpy kernel and two sub-4 us tail kernels are entirely launch overhead; the layer kernels at each end of the step already touch the same data. Folding them removes a special case (the 'step boundary' concept) rather than adding one, and removes four graph nodes. Nothing about the computation changes \u2014 the same values are produced at the same points, just inside a neighbouring kernel.",
+      "target_bottleneck": "engine_step | 3 scaffolding kernels plus a 32-byte memcpy per step, about 11 us/step of pure boundary bookkeeping across 5 launches",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "num_hidden_layers": "24",
+        "sampling": "greedy",
+        "hidden_size": "896"
+      },
+      "invariants": [
+        "the embedding lookup, final norm and output store compute exactly the same values in the same order; only their host-visible kernel boundary moves",
+        "the general path's separate pre/post kernels are retained for shapes that do not take the fused layer kernels",
+        "this deletes a special case; it adds no new guard"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "abdade1c57f53bb7-038f91e35e50e1dc-1",
+          "ratio": 1.0217585450066422,
+          "score": 1.7619755588895394,
+          "delivered": [
+            "compiled_kernel"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "0bf9e6a2ab47",
+      "title": "Have each vspec layer kernel issue cp.async.bulk.prefetch.L2 for the next layer's weight tiles before it finishes, so the following kernel starts against a warm",
+      "signature": "kernel:vspec_gemv:prefetch|memory:weights:cache|runtime:weight_table:cache",
+      "mechanism": "Decode is a fixed, fully known sequence of weight reads; nothing about layer i+1 is data-dependent. L2 prefetch costs no shared memory and has no completion mechanism to wait on, so it is free insurance against the cold-start latency that makes these kernels latency-bound. Each layer is ~30 MB against a 129 MB L2, so one layer of lookahead fits comfortably.",
+      "target_bottleneck": "resource | weight streaming latency between consecutive decode kernels; the 148 us attention and 134 us row-GEMV kernels each start cold",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "num_hidden_layers": "24",
+        "l2_bytes": "129200000",
+        "device": "cuda:0",
+        "weight_addresses_static": "true"
+      },
+      "invariants": [
+        "prefetch is a pure hint: it reads no registers and writes no memory, so arithmetic and results are bit-identical by construction",
+        "if the next-layer pointer table is absent (general path, dynamic weights) the prefetch is skipped and the kernel behaves exactly as today",
+        "prefetch addresses are 16B-aligned and sizes are 16B multiples, per the bulk-copy constraint"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "abdade1c57f53bb7-0bf9e6a2ab47e95d-1",
+          "ratio": 1.0328423136348754,
+          "score": 1.7810890074814538,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "5bae46b334b4",
+      "title": "Raise the vspec GEMVs' 642 GB/s streaming rate by changing only the issue pattern \u2014 16-byte vector loads per thread, more K-slices in flight per CTA, and cluste",
+      "signature": "kernel:vspec_gemv:overlap|kernel:vspec_gemv:vectorize|memory:weights:reorder",
+      "mechanism": "A 5 us kernel reading 13 KB per SM is latency-bound, not bandwidth-bound: too few loads are in flight. Widening each thread's load to 16 B and keeping eight K-chunks outstanding multiplies memory-level parallelism without touching the reduction tree; multicast divides HBM traffic for tiles that every CTA in a cluster reads. This is deliberately narrower than the full TMA-pipeline rewrite that produced no commit \u2014 no new pipeline, no L2 policy, just issue width and in-flight depth.",
+      "target_bottleneck": "resource | weight streaming at 642 GB/s of the 4572 GB/s GEMV ceiling (14%)",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "dtype": "bfloat16",
+        "device": "cuda:0",
+        "sm_arch": "10.0",
+        "cluster_support": "true"
+      },
+      "invariants": [
+        "the per-CTA K-slice boundaries and the dsmem combine order are unchanged, so the summation order and therefore the numerics are bit-identical",
+        "row padding is zero-filled, contributing exact zeros",
+        "if a weight tensor's row stride is not 16B-aligned after padding the kernel uses the existing scalar load path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "abdade1c57f53bb7-5bae46b334b45903-1",
+          "ratio": 1.1002472665917151,
+          "score": 1.8973257448578744,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": [
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "64cbfce4b07c",
+      "title": "Repair off_wide (batch 16, 1.349x) and off_batch4 by giving the vspec GEMV kernels a small-M tiled variant, so batch 2-16 requests use the specialised kernels w",
+      "signature": "graph:decode_graph:cache|kernel:vspec_gemv:parallelize|scheduler:admission:reorder",
+      "mechanism": "At M=1 the GEMV is bandwidth-bound and benefits from K-splitting; at M=16 the same weight tile serves 16 rows, so arithmetic intensity rises and K-splitting should shrink. One templated kernel covering both removes the cliff where a batch-16 request loses every specialisation at once. The off-spec legs are 28% of the priced score through rigidity, so a leg moving from 1.349x toward the declared figure is worth more than a marginal gain on b1_chat.",
+      "target_bottleneck": "offspec_speedup | off_wide 1.349x and off_batch4 behaviour: the M=1 cluster-K-split kernels cannot serve M>1, so every multi-sequence request leaves the fast path entirely",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "fast_path_batch_max": "16",
+        "hidden_size": "896",
+        "intermediate_size": "4864",
+        "dtype": "bfloat16"
+      },
+      "invariants": [
+        "the M=1 template instantiation is byte-identical in behaviour to today's kernel, so the declared workload's numerics do not change",
+        "the dsmem combine order is fixed by chunk index for every M, so results are reproducible at any batch size",
+        "batch sizes above the fast_path_batch_max guard still route to the general library path, which is retained"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "abdade1c57f53bb7-64cbfce4b07c7e0d-1",
+          "ratio": 1.0840351263055115,
+          "score": 1.8693686555032718,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "aa5c9fdb21fe",
+      "title": "Port recipe 497835210f1c (x1.39 on t1): run the prefill projection GEMMs on bf16 tensor cores with fp32 accumulation, fusing QKV+rope and gate/up/silu into larg",
+      "signature": "kernel:prefill_projections:vectorize|memory:activations:reorder|scheduler:prefill:overlap",
+      "mechanism": "Proven at x1.39 on the t1 lineage of this exact model, device and engine. Its precondition \u2014 that prefill is nearly half the floor and that every recipe in the lineage has instead moved decode host overhead \u2014 is exactly true here too: this lineage's last five candidates all touched decode. The model's reference dtype is already bf16, so bf16 MMA with fp32 accumulation is not a precision reduction relative to the declared weights, only a different accumulation order.",
+      "target_bottleneck": "roofline floor | prefill 118.81 ms of the 244.96 ms floor; at 22000 tokens the projections are genuinely compute-bound and tensor cores offer 1534 TFLOP/s against 66 TFLOP/s on CUDA cores",
+      "preconditions": {
+        "max_prompt_len": "22000",
+        "dtype": "bfloat16",
+        "device": "cuda:0",
+        "tensor_core_bf16": "available",
+        "quality_tier": "3"
+      },
+      "invariants": [
+        "operands stay bf16 as declared and accumulation stays fp32, so this is not a precision reduction, only a reassociation",
+        "tile and k-loop order are fixed at compile time, so the accumulation order is identical run to run",
+        "prompts below one tile, and any shape outside the guard, run the existing prefill path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "abdade1c57f53bb7-aa5c9fdb21fe4d3f-1",
+          "ratio": 1.0417866840493506,
+          "score": 1.7965131623730164,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "e1e0d33359f6",
+      "title": "Give the two laggard projections (qkv_rope at ~515 GB/s and o_proj at ~552 GB/s) the split-N + cluster-multicast treatment that already works for gate_up, so ev",
+      "signature": "kernel:o_proj_path_of_vspec_row_gemv_kernel:parallelize|kernel:vspec_qkv_rope_m1_kernel:parallelize|memory:qkv_and_o_weight_tiles:align",
+      "mechanism": "A 1.6-2.0 MB matrix read by a kernel that only occupies part of the device is latency-bound: too few outstanding loads per SM. Spreading the output dimension across all 152 SMs, multicasting the single 896-wide activation into each cluster's dsmem, and keeping eight 16-byte loads in flight per thread raises memory-level parallelism so these two kernels approach the 3500 GB/s the gate_up kernel already demonstrates on this machine.",
+      "target_bottleneck": "resource: weight streaming rate inside the small vspec projection kernels (95+139 us/step at ~520 GB/s)",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "device": "cuda:0",
+        "tensor_parallel_size": "1",
+        "fast_path_batch": "1",
+        "model": "Qwen2.5-0.5B hidden 896, qkv 1152 cols, head_dim 64"
+      },
+      "invariants": [
+        "numerics unchanged: fp32 accumulation with a fixed, CTA-index-ordered dsmem combine so the reduction tree is identical run to run",
+        "batch > 1 or hidden != 896 fails the shape guard and runs the existing general projection path"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "67d79db50fa9218f-135c213177f2c7a1-2",
+          "ratio": 1.0750704231221155,
+          "score": 2.039758791324838,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": [
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "0ecd08935ba1",
+      "title": "Take the largest single device term nobody in this lineage has touched: replace the generic paged fmhaSm100 kernel (144 us/step, 24% of device time) with a deco",
+      "signature": "kernel:decode_attention:partition|kernel:decode_attention:specialize|memory:kv_cache_pages:prefetch",
+      "mechanism": "The library kernel carries paged-KV indirection, causal masking and variable query length that a batch-1 single-token decode never needs; the measured gather rate on this device is 184 GB/s against 4572 GB/s for a straight GEMV, so indirection is the expensive part. At query_len 1 with 2 KV heads the whole operation is a strided KV read plus a softmax-weighted sum, and splitting the sequence across CTAs turns a latency-bound 6 us/call into a bandwidth-bound one.",
+      "target_bottleneck": "engine_step: fmhaSm100fKernel_QkvBfloat16OBfloat16H64PagedKvCausalP at 144 us/step over 24 calls, the single largest kernel in the step",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B",
+        "dtype": "bfloat16",
+        "batch_sizes": "[1]",
+        "max_model_len": "32768",
+        "fast_path_batch": "1",
+        "kv_heads": "2",
+        "head_dim": "64",
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "the log-sum-exp combine uses a fixed CTA-rank-ordered tree, so the softmax denominator is summed in the same order every run",
+        "query_len != 1, kv_heads != 2 or head_dim != 64 dispatch to the existing fmha kernel \u2014 all off-spec batches above 1 still have query_len 1 so they may use it, but prefill always uses the general kernel",
+        "online-softmax rescaling is done in fp32, matching the reference kernel's accumulator width"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "029f97b84a79716b-991549f772ae4c41-3",
+          "ratio": 1.0420816487456726,
+          "score": 2.1255952043072677,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "bdd12d426400",
+      "title": "Extend the L2 prefetch win that already paid 1.78x: raise the prefetch distance from one layer to two and pair it with a fractional eviction policy, so every la",
+      "signature": "kernel:all_vspec_layer_kernels:prefetch|memory:l2_eviction:cache|runtime:weight_arena:reorder",
+      "mechanism": "One-layer prefetch only covers the ~20 us a layer takes; the 129 MB L2 can hold roughly 60 MB of two layers' weights (30 MB/layer) with room for KV. Prefetching two layers ahead means a tile has a full layer of latency to land, and an evict_last hint on in-flight prefetches stops the current layer's own streaming reads from evicting them before use.",
+      "target_bottleneck": "resource: cold-start latency at each of the ~7 kernel boundaries per layer; weight streaming at 963 GB/s of 4572 GB/s",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B",
+        "dtype": "bfloat16",
+        "batch_sizes": "[1]",
+        "max_model_len": "32768",
+        "device": "cuda:0"
+      },
+      "invariants": [
+        "prefetch has no completion semantics and cannot change any value read, so numerics are bit-identical by construction",
+        "at prompts near 32000 the KV working set grows; the prefetch distance drops to 1 when context exceeds a compiled threshold",
+        "general path unchanged for batch > 1"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "029f97b84a79716b-9a3a93951f523c0a-3",
+          "ratio": 1.0334240079453574,
+          "score": 2.107935705372692,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "48f737726695",
+      "title": "Give the qkv projection \u2014 now the slowest streamer in the step at roughly 2 MB per layer in 2.4 us \u2014 the same split-N plus cluster-multicast treatment the paren",
+      "signature": "kernel:qkv_projection:partition|kernel:qkv_projection:pipeline|memory:weight_tiles:align",
+      "mechanism": "At 1152x896 bf16 the qkv weight block is ~2 MB; a 2.4 us kernel reading it sustains well under the 4572 GB/s GEMV ceiling because only one load is in flight per thread and the CTA count is too small to saturate 152 SMs. Splitting N across a 4-CTA cluster quadruples resident CTAs, multicast delivers the single shared activation vector once instead of four times, and a 2-stage TMA pipeline hides HBM latency behind compute of the previous stage.",
+      "target_bottleneck": "resource: weight streaming rate inside _vspec_qkv_rope_m1_kernel (59 us/step, 24 calls, the lowest bytes-per-microsecond of the four projections)",
+      "preconditions": {
+        "model": "Qwen2.5-0.5B",
+        "dtype": "bfloat16",
+        "batch_sizes": "[1]",
+        "device": "cuda:0",
+        "fast_path_batch": "1",
+        "features": "TMA/bulk-async, thread-block clusters"
+      },
+      "invariants": [
+        "reduction order inside the cluster is fixed by CTA rank, so the fp32 accumulation sequence is identical run to run",
+        "rope is applied after the full K reduction exactly as today",
+        "batch != 1 or head counts != 14/2 fall through to the existing small-M tiled variant",
+        "numerics: same bf16 operands, same fp32 accumulator width"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "029f97b84a79716b-ebf9ad29da70628f-3",
+          "ratio": 1.0444066027529362,
+          "score": 2.1303375496830093,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": [
+            "threads"
+          ]
+        }
+      ]
+    },
+    {
+      "recipe_id": "d78a692fda8b",
+      "title": "Attack the 346 ms host stall where it actually lives \u2014 outside steady decode, which already runs at busy fraction 0.929 \u2014 by making every per-request setup step",
+      "signature": "runtime:allocator:pin|runtime:request_admission:preallocate|scheduler:per_request_setup:reorder",
+      "mechanism": "Steady decode is already device-bound, so the stall is prefill plus the first-token and teardown edges: allocation, block-table construction and Python object creation that the device waits through. Moving all of it to load time leaves per-request work that is an index assignment, which costs microseconds instead of milliseconds, and keeps the device fed across the request boundary.",
+      "target_bottleneck": "host stall: 346.5 ms of 638.2 ms wall, concentrated at request edges since steady decode is 0.929 busy and the whole run is 0.384",
+      "preconditions": {
+        "batch_sizes": "[1]",
+        "min_prompt_len": "10",
+        "max_prompt_len": "22000",
+        "max_model_len": "32768",
+        "engine": "vllm-0.30.0",
+        "host_cpus": "8"
+      },
+      "invariants": [
+        "no numerics touched: this moves allocation, not computation",
+        "pool exhaustion (batch above 16 or context above 32768) falls back to the dynamic allocation path, which is retained",
+        "pools are zero-initialised at acquisition so a reused buffer cannot leak state between requests, which would otherwise break run-to-run reproducibility"
+      ],
+      "observations": [
+        {
+          "target": "Qwen2.5-0.5B @ NVIDIA GB200 / vllm-0.30.0 / t3",
+          "run": "t3-seedgen6-opus5",
+          "case_id": "c723e547960b973e-9aa9e7fe40866f0d-5",
+          "ratio": 1.0827329722263963,
+          "score": 2.306586707013783,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "eec7c83f406b",
+      "title": "Exploit cross-step redundancy: gate on the measured relative change of the timestep-modulated latent between adjacent sampler steps and, when it is below a cali",
+      "signature": "kernel:dit_block_residual:cache|runtime:sampler_loop:cache|scheduler:skip_policy:reorder",
+      "mechanism": "At high noise the sampler moves the latent only slightly per step, so a block's residual delta from step k is close to its delta at step k+1. The published step-cache mechanism measures a cheap proxy (the relative change of the timestep-modulated input) and, below a sigma-dependent threshold, reuses the cached residual delta for the deeper blocks rather than running them. The contract here is a declared budget, not bit-exactness: lpips_vs_gold at most 0.1 relative, hf_energy_floor at most 0.1 relative. Spending that budget buys a proportional cut in block compute and in the weight streaming th",
+      "target_bottleneck": "stage_0_gen | total DiT block compute across the sampler trajectory, the resource that scales with the step count and that no specialisation in this lineage has spent",
+      "preconditions": {
+        "task": "t2va",
+        "dit_blocks": 52,
+        "steps": "[6, 8, 20, 32, 50]",
+        "batch_sizes": "[1]",
+        "tensor_parallel_size": 1,
+        "fast_path_steps_min": 20,
+        "fast_path_sampler": "deterministic flow-matching or DDIM-style scheduler with a known timestep sequence"
+      },
+      "invariants": [
+        "Runtime gate: skipping happens only when the measured relative change is below the per-sigma threshold and the step index is outside the protected head and tail windows; otherwise the full 52-block stack runs.",
+        "The cache is keyed by (block index, num_latent_tokens) and invalidated whenever the token count changes, so off-spec shapes can never read a stale delta.",
+        "Determinism: the skip decision is a deterministic function of the latent and the fixed threshold schedule, so the same request takes the same decisions every run and the result reproduces run to run.",
+        "The declared quality gate is evaluated end to end per scenario; if any scenario exceeds 0.1 relative lpips the thresholds are reduced globally, never tuned per scenario.",
+        "Fallback: if the pipeline's sampler is not the deterministic scheduler the thresholds were derived for, the loop runs unmodified."
+      ],
+      "observations": [
+        {
+          "target": "MiniMax-H3-FL2VA @ NVIDIA GB200 / vllm-omni-0.30.0 / t3",
+          "run": "h3-gold-30g",
+          "case_id": "828c20df42a3224f-eec7c83f406b0720-1",
+          "ratio": 1.5624403024354034,
+          "score": 1.559203741262724,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "df8adbdf731a",
+      "title": "Open the operand-precision axis the lineage has never spent: route the DiT's dense projections through fp8 e4m3 tensor-core GEMMs with per-token activation scal",
+      "signature": "kernel:block_projections_qkv_out_fc1_fc2:quantize|memory:checkpoint_weights:cast|runtime:scale_cache:cache",
+      "mechanism": "Every executed block is dominated by four large GEMMs whose operands are bf16, so the step runs at the bf16 tensor-core rate even though the reduction is already fp32-accumulated. e4m3 MMA runs at roughly twice that rate on this part and the weights halve, so an executed block's math cost drops toward half with the block count unchanged. The accuracy argument is per-token activation scaling: residual-stream outliers are absorbed by the token scale, per-channel weight scales keep quantization error uniform across output features, and the sensitive paths (the M=1 AdaLN projection whose output mo",
+      "target_bottleneck": "stage_0_gen | the math rate of the dense GEMM path (about 110 TFLOP per executed step at roughly half the bf16 tensor-core rate; the incumbent reduces how many blocks run, this changes how fast each executed block's math runs)",
+      "preconditions": {
+        "dit_blocks": 52,
+        "dtype": "bfloat16",
+        "tensor_parallel_size": 1,
+        "batch_sizes": "[1]",
+        "resolutions": "['256x448', '448x256', '672x384', '832x480']",
+        "contract_tier": "quality_budget, block-wise mixed precision including sub-8-bit allowed"
+      },
+      "invariants": [
+        "the calibration is static and identical for every request at the same shape, so reruns reproduce bit-identically",
+        "fp32 accumulation with a fixed K order gives a deterministic combine order",
+        "falls back to bf16 when the device does not support e4m3 scaled matmul, when K or N is not a multiple of 16, when a scale is non-finite, or when max-abs exceeds the e4m3 range after scaling",
+        "the fallback is per layer, not per request: a layer that fails a guard runs bf16 while the rest stay fp8",
+        "AdaLN projection, RoPE, attention and the final layer are never quantized",
+        "lpips, hf energy and audio energy are measured on all six legs"
+      ],
+      "observations": [
+        {
+          "target": "MiniMax-H3-FL2VA @ NVIDIA GB200 / vllm-omni-0.30.0 / t3",
+          "run": "h3-gold-30g",
+          "case_id": "b52a01de4b46b638-ab4b6e151ed03aa7-3",
+          "ratio": 1.0799315051853462,
+          "score": 1.6838332431924765,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    },
+    {
+      "recipe_id": "5e80f47161ec",
+      "title": "Explore the video VAE decoder as a first-class target, an axis this lineage has never touched: its 3D convolutions run in default NCDHW under fp16 autocast with",
+      "signature": "memory:video_vae_decoder_3d_convolutions:reorder",
+      "mechanism": "cudnn's NCDHW 3D-conv kernels at these shapes pay layout conversions and select non-tensor-core paths; NDHWC (channels_last_3d) reaches the tensor-core 3D-conv kernels and folds the transposes into the boundary copies. The chunked streaming decoder already writes uint8 per temporal chunk, so the final permute can be absorbed into that write and the change is confined to the decoder. The algorithm is pinned explicitly rather than autotuned, so the reduction order per shape is fixed and the same request produces the same frames run to run.",
+      "target_bottleneck": "The decoder's conv roofline: frame-proportional at 83.4 ms per second of video, which is the largest single term outside the DiT step and the only large term that no landed change has ever addressed.",
+      "preconditions": {
+        "resolutions": "[\"448x256\", \"672x384\", \"832x480\", \"256x448\"]",
+        "duration_s": "[4.0, 8.0]",
+        "vae_ratio": 16,
+        "vae_ratio_t": 4,
+        "audio_sample_rate": 32000
+      },
+      "invariants": [
+        "runtime guard: the channels_last_3d path is used only when the decoder input is 5D, the layout conversion is exact, and the decoded frames match the NCDHW path within the harness's tolerance on a per-request self-check of the first chunk",
+        "general fallback: any other decoder, any tensor that cannot be converted without a copy larger than the gain, and any backend that rejects the format runs the current NCDHW path",
+        "the output dtype, permutation and uint8 rounding are unchanged, and the audio branch is untouched",
+        "determinism: a pinned cudnn algorithm (no benchmark autotuning) makes the conv reduction order fixed per shape"
+      ],
+      "observations": [
+        {
+          "target": "MiniMax-H3-FL2VA @ NVIDIA GB200 / vllm-omni-0.30.0 / t3",
+          "run": "h3-gold-30g",
+          "case_id": "a55f9592c2a07524-5a7dbc917b7e9b64-11",
+          "ratio": 1.1272722480782364,
+          "score": 1.898138485442451,
+          "delivered": [
+            "reduced_precision"
+          ],
+          "claimed_not_delivered": []
+        }
+      ]
+    }
+  ]
+}

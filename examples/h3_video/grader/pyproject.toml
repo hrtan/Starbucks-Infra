@@ -1,0 +1,24 @@
+[project]
+name = "h3-video-grader"
+version = "0.1.0"
+requires-python = ">=3.10"
+# lpips is imported by quality.py for `lpips_vs_gold`, the tier-3 gate's
+# main metric. It used to be picked up from the orchestrator's own
+# site-packages, which is not a dependency -- it is a coincidence: when a
+# restart wiped that environment the gate died with ModuleNotFoundError
+# after a full 43-request grading run. Declared here so the grader venv
+# installs it, and torch/torchvision stay unpinned so the inherited CUDA
+# build is used rather than a second copy being pulled in.
+# torchaudio is imported by quality.py `_log_mel` for the audio gate. It MUST
+# be declared: lpips pulls a private torch into the grader venv, and with
+# system_site_packages the otherwise-inherited /opt/venv torchaudio is built
+# against a DIFFERENT torch and fails torch.ops.load_library. Installing it
+# here pairs it with the grader venv's own torch.
+dependencies = ["lpips>=0.1.4", "torchaudio"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/h3_video_grader"]

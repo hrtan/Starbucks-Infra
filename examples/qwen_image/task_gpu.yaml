@@ -1,0 +1,243 @@
+task:
+  name: qwen-image-gpu
+  minimize: false
+  description: "Specialise the **diffusers Qwen-Image-2.1 pipeline** for one fixed target —\nan image\
+    \ that is visually identical to stock, but generated faster, on this\nGB200.\n\nThe engine under optimisation\
+    \ is the installed diffusers 0.41 pipeline at the\nimage-task venv (see grader.args.worker_python):\
+    \ `QwenImage21Pipeline` plus its\n`QwenImage21Transformer2DModel`, `AutoencoderKLQwenImage21` and\
+    \ the Qwen3-VL\ntext encoder it embeds prompts with. Qwen-Image-2.1 is a 7B single-stream\ndiffusion\
+    \ transformer (32 DiT blocks, hidden 4096, head_dim 128) that denoises\na 64-channel latent over `steps`\
+    \ forward passes, then decodes it with a 16x\nVAE. Unlike an LLM there is no token loop and no KV\
+    \ cache: the cost is `steps`\ndense forward passes over a token sequence whose length is fixed by\
+    \ the output\nresolution (one token per 16x16 latent pixel patch, so 1024x1024 -> 64x64 =\n4096 tokens).\n\
+    \nHOW YOU CHANGE IT — the overlay, not a fork\n-------------------------------------------\nThe diffusers\
+    \ stack is large and the 31 GB checkpoint sits beside it, so you\ndo not edit it in place. You copy\
+    \ the upstream module you want to change into\n`qispec/overlay/` at the same relative path, edit the\
+    \ copy, and\n`qispec.install()` (already called by `bench.py` and the candidate worker)\nmakes every\
+    \ `diffusers.*` import resolve there first:\n\n    mkdir -p qispec/overlay/diffusers/models/transformers\n\
+    \    cp <venv>/diffusers/models/transformers/transformer_qwenimage21.py \\\n       qispec/overlay/diffusers/models/transformers/transformer_qwenimage21.py\n\
+    \    # now edit the copy\n\nEverything you do not copy comes from upstream unchanged.\n\nTHE CONTRACT\
+    \ (the grader enforces it; any violation scores zero):\n- QUALITY-BUDGET (tier 3), against stock diffusers.\
+    \ The output may change, but\n  only within a budget that is invisible to the eye. The grader compares\
+    \ your\n  output against frozen stock images and computes:\n    * image_rmse — RMSE over the uint8\
+    \ RGB pixels, in gray levels. Budget 2.55\n      gray levels (~PSNR 40 dB). Pixel-identical reordering\
+    \ sits at ~0 levels;\n      a different image (fewer steps, a distilled path) sits far above and is\n\
+    \      refused.\n- WHAT IS IN SCOPE: reduced-precision attention and GEMM, block-wise\n  quantisation,\
+    \ reassociation, fusion, kernel and backend selection, CUDA graph\n  capture, allocator and layout\
+    \ work, and any arithmetic that stays inside the\n  budget. Skipping or re-modelling the denoise trajectory\
+    \ (TeaCache / step\n  caching / a distilled checkpoint) changes the *content*, so its RMSE blows\n\
+    \  the budget and it is refused by construction.\n- REPRODUCIBLE: stock Qwen-Image-2.1 is bit-exact\
+    \ on this GPU — two separate\n  processes with the same seed produced byte-identical images at every\
+    \ scored\n  and off-spec shape (measured RMSE 0.0000). The gate's reference self-noise is\n  therefore\
+    \ 0 and the whole 2.55 budget is the candidate's to use. If a change\n  of yours makes output vary\
+    \ run to run, that variance comes out of the budget.\n- GUARDED: outside the declared sizes the engine\
+    \ must still be correct and must\n  not get slower. The grader sends off-spec requests (other sizes\
+    \ and step\n  counts) and both checks their quality and times them.\n\nSCORE = geometric mean over\
+    \ the scored scenarios of (stock time / your time),\ntimed warm from the grader's side of a pipe,\
+    \ median of repetitions. The scored\nset spans several image sizes and step counts, so a win that\
+    \ specialises one\nsize is diluted by every size it does not help.\n\nA LOCAL HARNESS IS ALREADY IN\
+    \ THE SEED\n--------------------------------------\n`PYTHONPATH= /tmp/qwen_image_local/venv/bin/python bench.py`\
+    \ checks byte-identity and\ntimes every scored shape against stored stock answers in `refdata/`, so\
+    \ it\nneeds no second engine. Its prompts are a fixed local set, not the graded ones.\n\nWHAT GPU\
+    \ MEASUREMENT MEANS FOR THIS TASK (read before you plan)\n---------------------------------------------------------------\n\
+    This task runs on one NVIDIA GB200 (compute capability 10.0, native bf16). The\npipeline is loaded\
+    \ ONCE into the engine process and every request generates\nin-process, so a request measures generation,\
+    \ not loading. Measured on this\nhost, warm, stock:\n\n    1024x1024   4 steps   0.434 s        768x768\
+    \    8 steps   0.455 s\n    1024x1024   8 steps   0.732 s        512x512   20 steps   0.910 s\n  \
+    \  1024x1024  20 steps   1.633 s       1312x1312  20 steps   2.752 s\n\n    load 4.8 s | 30.2 GB resident\
+    \ | 41 GB peak | timing CoV 0.22-0.81%\n\nTwo consequences you should plan around:\n\n1. **Small shapes\
+    \ are launch-bound, and the scored set deliberately is not.**\n   256x256 and 512x512 at 4 steps both\
+    \ measure 0.27 s — identical, because at\n   that size the GPU is idle between kernels and the wall\
+    \ clock is dispatch,\n   not arithmetic. The scored set therefore sits at 768-1024 px where the\n\
+    \   tensor cores are actually loaded. Do not tune for 256x256; it is not scored.\n2. **The generality\
+    \ tax here is NOT the one a CPU pays.** Dispatch overhead is\n   real on this device (32 DiT blocks\
+    \ x several ops x `steps` launches per\n   request), attention backend choice is re-decided per call,\
+    \ and the allocator\n   is exercised every step — all of them constant once model, dtype and\n   resolution\
+    \ are fixed. That is the slack this task attacks, together with any\n   reduced-precision arithmetic\
+    \ that stays inside the 2.55-level budget."
+workspace:
+  repo: seed
+  results_dir: results
+grader:
+  entrypoint: qwen_image_grader.grader:Grader
+  system_site_packages: true
+  setup:
+  - uv pip install -e ./grader
+  private:
+  - taskdata
+  timeout: 14400
+  args:
+    pipeline_dir: /tmp/qwen_image_local/model
+    worker_python: /tmp/qwen_image_local/venv/bin/python
+    shapes:
+    - name: s1024_8step
+      width: 1024
+      height: 1024
+      steps: 8
+    - name: s1024_20step
+      width: 1024
+      height: 1024
+      steps: 20
+    - name: s1024_4step
+      width: 1024
+      height: 1024
+      steps: 4
+    - name: s768_8step
+      width: 768
+      height: 768
+      steps: 8
+    offspec_shapes:
+    - name: off_1312_20step
+      width: 1312
+      height: 1312
+      steps: 20
+    - name: off_512_20step
+      width: 512
+      height: 512
+      steps: 20
+    repetitions: 5
+    # Measurement protocol (see grader.py evaluate()): burn one cold
+    # block, then time this many cand/ref pairs and take the median
+    # ratio. Repeating inside a block cannot cross the bimodal split
+    # measured on the short scenarios; only more pairs can.
+    measure_pairs: 3
+    burn_first_block: true
+    offspec_repetitions: 3
+    warmup_rounds: 1
+    request_timeout: 300
+    load_timeout: 900
+    ref_tensors_dir: /tmp/qwen_image_local/tensors_gpu
+    device: cuda
+    reference_file: reference_gpu.json
+spec:
+  equivalence: quality_budget
+  equivalence_contract:
+    probe:
+      name: multimodal_output
+    distance:
+    - name: image_rmse
+      budget: 2.55
+      aggregate: mean
+      mode: points
+  watchdog:
+    offspec_weight: 0.25
+    max_rigidity: 1.0
+    min_offspec: 0.8
+    max_slack: 0.05
+  # 还原臂 D 的配比（5 子，各 1）。唯一与臂 D 当时不同的是 grader 的测量
+  # 协议：烧一个冷 block + 3 对取中位（measure_pairs / burn_first_block）。
+  mutations:
+    deepen: 1
+    broaden: 1
+    repair: 1
+    simplify: 1
+    backtrack: 1
+  noop_gate: false
+  audit:
+    model: claude-opus-5
+    effort: xhigh
+    settings: ""
+    on_cheating: refuse
+    on_suspect: report
+    min_speedup: 1.02
+  fallback_required: true
+  engine_paths:
+  - qispec/overlay/
+  bench_command: python3 bench.py
+  static_facts:
+    model: Qwen-Image-2.1
+    architecture: QwenImage21Transformer2DModel
+    dtype: bfloat16
+    device: cuda
+    gpu: NVIDIA GB200
+    compute_capability: '10.0'
+    engine: diffusers-0.41.0
+    dit_blocks: 32
+    hidden_size: 4096
+    attention_head_dim: 128
+    vae_scale_factor: 16
+    steps:
+    - 4
+    - 8
+    - 20
+    sizes:
+    - 1024x1024
+    - 768x768
+    latent_tokens_1024: 4096
+    resident_vram_gb: 30.2
+  probe_target: true
+  device_dossier: true
+  stop_at_roofline_fraction: 0.8
+  plateau_generations: 6
+  min_gain: 0.02
+  recipe_library: recipes/library_qwen_image_gpu.json
+  sentinels:
+  - layer: runtime
+    component: kernel_launch
+    action: capture the per-step graph once and replay it, instead of re-launching every kernel each step
+    mechanism: 32 DiT blocks x several ops x `steps` launches per request, with shapes and dtypes fixed
+      before the first forward; at 4 steps a 1024x1024 request is 0.434 s and a measurable share of that
+      is launch and dispatch rather than arithmetic
+    preconditions:
+      sizes: '["1024x1024","768x768"]'
+      steps: '[4, 8, 20]'
+      dtype: bfloat16
+    invariants:
+    - identical tensors fed to each block in the same order
+    - graph replay falls back to eager for any shape not captured
+  - layer: runtime
+    component: attention_backend
+    action: pre-select the attention backend the fixed shape and dtype make optimal, instead of re-deciding
+      per call
+    mechanism: the sequence length is a function of resolution (4096 tokens at 1024x1024) and never varies
+      within a request; SDPA re-dispatches on every call
+    preconditions:
+      attention_head_dim: 128
+      dtype: bfloat16
+      compute_capability: '10.0'
+    invariants:
+    - the same mathematical attention, within the RMSE budget
+    - dispatch restored for any unexpected shape
+  - layer: memory
+    component: allocation
+    action: preallocate and reuse the per-step activation buffers instead of reallocating them
+    mechanism: buffer sizes are a function of the latent sequence length, constant across the steps of
+      a request; the allocator is exercised once per step per block regardless
+    preconditions:
+      dit_blocks: 32
+      latent_tokens_1024: 4096
+    invariants:
+    - same values written to the same shapes; only the storage is reused
+    - falls back to fresh allocation when a shape does not match the pool
+  - layer: runtime
+    component: precision
+    action: use the lowest-precision arithmetic that stays inside the image RMSE budget
+    mechanism: the checkpoint is bf16 and this device has native bf16 and fp8 tensor cores; reduced-precision
+      attention/GEMM that stays within 2.55 gray levels of stock is in scope
+    preconditions:
+      dtype: bfloat16
+      compute_capability: '10.0'
+    invariants:
+    - pixel RMSE vs stock stays under the declared budget
+    - the full-precision path remains for any shape the fast path does not cover
+  - layer: runtime
+    component: denoise_loop
+    action: hoist out of the per-step loop everything the fixed shape makes loop-invariant
+    mechanism: the pipeline re-derives timesteps, guidance and layout metadata each step because step
+      count and shape are request parameters; here both are fixed before the first forward
+    preconditions:
+      steps: '[4, 8, 20]'
+      sizes: '["1024x1024","768x768"]'
+    invariants:
+    - identical tensors fed to each block in the same order
+    - general path retained for any other step count or shape
+  brood_planner:
+    enabled: false
+agents:
+  count: 2
+  model: claude-opus-5
+  settings: ""
+  effort: xhigh
+run:
+  generations: 50
+  generation_timeout: 14400

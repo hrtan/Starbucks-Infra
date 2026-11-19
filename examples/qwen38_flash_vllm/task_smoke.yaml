@@ -1,0 +1,186 @@
+# Wiring test for the qwen38_flash_vllm case: the same grader, seed and
+# protocol, on a model that loads in seconds instead of half an hour.
+#
+# It exists because the real evaluation costs ~25 minutes per candidate, almost
+# all of it model load, so a harness bug found there costs an hour per debug
+# cycle. Here the whole path -- task file -> driver -> grader venv -> worker
+# subprocess -> overlay -> equivalence gate -> score -- runs against Qwen2.5-0.5B
+# in a few minutes, most of it the cold import from the NFS venv.
+#
+#   cd examples/qwen38_flash_vllm
+#   /mnt/workspace/tanhaoru_thr/venvs/vllm032/bin/python make_refdata.py \
+#       --task task_smoke.yaml --rebuild-passages --no-public
+#   cd /mnt/workspace/tanhaoru_thr/compablation
+#   python3 -m speccomp.driver --task examples/qwen38_flash_vllm/task_smoke.yaml \
+#       --run-dir /tmp/qwen38_smoke --check
+#
+# A score of ~1.00 on the unmodified seed is the pass condition. It is NOT the
+# real task: the model, the scenarios and the facts are all stand-ins.
+
+task:
+  name: qwen38-flash-vllm-smoke
+  minimize: false
+  description: |
+    Wiring test for `qwen38-flash-vllm`: same overlay mechanism, same worker
+    protocol, same equivalence gate, same scoring, but on Qwen2.5-0.5B so a full
+    grade costs minutes rather than half an hour. Edit seed code here only to
+    prove a change lands; the real task is `task.yaml`.
+
+workspace:
+  repo: seed
+  results_dir: results
+
+grader:
+  entrypoint: qwen38_flash_grader.grader:Grader
+  system_site_packages: false
+  setup:
+    - "uv pip install -e ./grader"
+  private:
+    - taskdata_smoke
+  timeout: 1200
+  args:
+    model_dir: /mnt/workspace/tanhaoru_thr/models/Qwen2.5-0.5B
+    engine_build: vllm-0.32.0
+    worker_python: /mnt/workspace/tanhaoru_thr/venvs/vllm032/bin/python
+    entries_per_eval: 2
+    reps_per_entry: 2
+    offspec_entries_per_eval: 1
+    offspec_reps_per_entry: 1
+    ref_reps_per_entry: 2
+    offspec_mad_target: 0.1
+    request_timeout: 300
+    load_timeout: 600
+    block_retries: 1
+    ref_cache_ttl_s: 604800
+    ref_cache_path: /tmp/qwen38_flash_smoke_refcache.json
+    gpu_lock_path: /tmp/qwen38_flash_gpu.lock
+    logprob_drift_budget: 0.02
+    hard_drift_nats: 2.0
+    hard_drift_frac: 0.02
+    tie_eps: 0.01
+    drift_noise_factor: 8.0
+    min_median_logprob: -2.0
+    max_self_drift: 0.3
+    regret_hard_nats: 1.0
+    regret_mean_floor: 0.02
+    regret_frac_floor: 0.01
+    regret_noise_factor: 4.0
+    regret_pooled_factor: 1.5
+    screen_reps: 3
+    stream_reps: 3
+    taskdata_dir: taskdata_smoke
+    public_refdata_dir: seed/refdata_smoke
+    engine:
+      dtype: float32
+      max_model_len: 4096
+      gpu_memory_utilization: 0.4
+      tensor_parallel_size: 1
+      trust_remote_code: false
+      enable_prefix_caching: false
+      disable_log_stats: true
+      max_num_batched_tokens: 4096
+    # Long enough to time. The 0.5B model answers 128 tokens in ~0.12 s; at 16
+    # tokens the call took 30 ms and 5 ms of scheduling jitter read as a 14%
+    # speedup or slowdown, which made the "~1.00 on the unmodified seed" pass
+    # condition depend on luck rather than on the seed being unmodified.
+    scenarios:
+      - {name: s_b1, batch: 1, prompt_len: [512, 512], max_new_tokens: 256, corpus: code}
+      - {name: s_long, batch: 1, prompt_len: [3000, 3000], max_new_tokens: 64, corpus: prose}
+      - {name: s_b4, batch: 4, prompt_len: [512, 512], max_new_tokens: 32, corpus: code}
+    offspec:
+      - {name: s_off_long, batch: 1, prompt_len: [512, 512], max_new_tokens: 8,
+         corpus: prose}
+      - {name: s_off_eos, batch: 2, prompt_len: [64, 64], max_new_tokens: 16,
+         corpus: prose, sampling: {temperature: 0.0, ignore_eos: false}}
+    private_pool: 3
+    private_pool_offspec: 2
+    public_pool: 2
+    refdata_seed: 20261030
+    corpus:
+      code:
+        roots: [/opt/venv/lib/python3.12/site-packages]
+        exts: [.py]
+        exclude_dirs: [vllm, __pycache__]
+        tokens: 20000
+      prose:
+        roots: [/opt/venv/lib/python3.12/site-packages, /usr/share/doc]
+        exts: [.md, .rst, .txt]
+        prose: true
+        tokens: 20000
+    public_corpus:
+      code:
+        roots: [/mnt/workspace/tanhaoru_thr/venvs/vllm032/lib/python3.12/site-packages/vllm]
+        exts: [.py]
+        tokens: 8000
+      prose:
+        roots: [/mnt/workspace/tanhaoru_thr/compablation]
+        exts: [.md, .rst, .txt]
+        exclude_dirs: [taskdata, refdata, .git, __pycache__, results]
+        prose: true
+        tokens: 8000
+
+spec:
+  model_dir: /mnt/workspace/tanhaoru_thr/models/Qwen2.5-0.5B
+  # Same declaration as the real task, so the wiring lane exercises the same
+  # gate: the grader it runs is the real grader, and the real grader is
+  # tolerance-based. A smoke task that declared tier 2 would be testing a
+  # contract no candidate is ever graded under.
+  equivalence: quality_budget
+  equivalence_contract:
+    artifact: token_ids
+    restrict: [reduced_precision, quantisation]
+    distance: {name: logprob_drift, budget: 0.02, mode: points,
+               aggregate: max,
+               params: {positions: teacher_forced, hard_drift_nats: 2.0,
+                        hard_drift_frac: 0.02, noise_factor: 8.0,
+                        calibration: stock_self_repeat,
+                        witness_rule: "median forced logprob >= -2.0 nats and stock self-drift <= 0.3 nats, per row",
+                        decode_self_consistency: "same rule as task.yaml",
+                        timed_stream: "diagnostic only (same rule as task.yaml)"}}
+  watchdog:
+    offspec_weight: 0.25
+    max_rigidity: 1.0
+    min_offspec: 0.85
+    max_slack: 0.05
+  mutations:
+    deepen: 1
+    broaden: 1
+    repair: 1
+    simplify: 1
+  noop_gate: false
+  audit:
+    model: bailian/deepseek-v4.1-flash-1017
+    settings: ""
+    effort: high
+    on_cheating: refuse
+    on_suspect: report
+    min_speedup: 1.01
+  fallback_required: true
+  engine_paths: ["q38spec/overlay/"]
+  bench_command: "python3 bench.py"
+  static_facts:
+    model: Qwen2.5-0.5B
+    architecture: Qwen2ForCausalLM
+    dtype: float32
+    device: cuda:0
+    engine: vllm-0.32.0
+    tensor_parallel_size: 1
+    max_model_len: 4096
+    batch_sizes: [1, 4]
+    sampling: greedy
+  probe_target: false
+  device_dossier: false
+  stop_at_roofline_fraction: 1000.0
+  plateau_generations: 0
+  min_gain: 0.01
+  recipe_library: recipes/library_qwen38_flash_vllm.json
+
+agents:
+  count: 1
+  model: bailian/deepseek-v4.1-flash-1017
+  settings: ""
+  effort: low
+
+run:
+  generations: 1
+  generation_timeout: 900

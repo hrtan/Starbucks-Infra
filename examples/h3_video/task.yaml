@@ -1,0 +1,618 @@
+task:
+  name: h3-video
+  minimize: false
+  description: |
+    Specialise **vLLM-Omni's MiniMax-H3 pipeline** for one fixed target —
+    under a quality budget: the output may change, but only within the declared
+    RMSE bounds below (invisible to eye and ear).
+
+    The engine under optimisation is the installed vLLM-Omni 0.30.0 at
+    `<H3_VENV>/lib/python3.12/site-packages/vllm_omni` on top of vLLM
+    0.30.0 (read both freely). The model weights live at
+    `models/MiniMax-H3/FL2VA` (staged locally from NAS; see README). H3 is a
+    33B-parameter joint video/audio diffusion transformer: a packed multimodal
+    sequence of `[text | condition | audio | video]` tokens goes through 52
+    single-stream DiT blocks per denoise step, then a 16x-spatial /
+    4x-temporal video VAE and a separate stereo audio VAE decode the latents.
+    Unlike an LLM, there is no KV cache and no token loop — the cost is a
+    fixed number of dense forward passes over a sequence whose length is
+    known before the first one starts.
+
+    The code that matters is concentrated and readable:
+    `vllm_omni/diffusion/models/minimax_h3/` holds the pipeline, the denoise
+    loop, the packed-sequence layout, the AdaLN cache, the temporal chunking
+    and the VAE ops; `vllm_omni/diffusion/` holds the scheduler, the attention
+    backend selection and the distributed VAE paths.
+
+    HOW YOU CHANGE IT — the overlay, not a fork
+    -------------------------------------------
+    The installed stack is large and partly compiled, and the checkpoint beside
+    it is 134 GiB, so you do not edit it in place. You copy the upstream file
+    you want to change into `h3spec/overlay/` at the same relative path, edit
+    the copy, and `h3spec.install()` makes every `vllm_omni.*` and `vllm.*`
+    import resolve there first:
+
+        mkdir -p h3spec/overlay/vllm_omni/diffusion/models/minimax_h3
+        cp <H3_VENV>/lib/python3.12/site-packages/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py \
+           h3spec/overlay/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
+        # now edit the copy
+
+    Everything you do not copy comes from upstream unchanged. `h3spec/overlay/`
+    is therefore exactly the patch this specialisation produces — keep it as
+    small as it can be, and never copy a file you did not actually change.
+
+    THE CONTRACT (the grader enforces it; any violation scores zero):
+    - QUALITY-BUDGET (tier 3), measured against the model's OWN step-degradation
+      curve rather than against the stock output of your request. For every
+      scenario the grader holds two frozen stock outputs: GOLD, which is stock
+      at 50 steps for that shape and prompt, and a FLOOR, which is stock at
+      that scenario's declared `floor_steps`. The gate is one sentence:
+
+          your output must be no further from gold than stock-at-floor_steps is.
+
+      Three criteria, all relative to that floor with 10% slack:
+        * lpips_vs_gold   — perceptual distance (LPIPS/VGG16). The main gate.
+        * hf_energy_floor — a one-sided DETAIL LOWER BOUND. You may not be
+          blurrier than the floor. A pure distance can be reduced by emitting
+          something smoother, which scores well and looks worse; this closes
+          that door.
+        * mel_vs_gold     — audio, on a log-mel spectrogram (the audible axis).
+      video_rmse and audio_rel_rmse are still reported, but no longer gate.
+
+    - THE STEP COUNT IS A RESOURCE YOU MAY SPEND, not a measurement condition.
+      `floor_steps` is literally the budget: a 50-step scenario with
+      floor_steps 16 says "deliver 16-step quality for a 50-step request, as
+      fast as you can". Nothing is ever run at floor_steps during grading —
+      it only names which frozen reference supplies the threshold.
+    - WHAT IS THEREFORE IN SCOPE is anything that clears that gate, judged by
+      the grader, not by you: FP8 / NVFP4 / reduced-precision GEMM and
+      attention, SAGE, skip-softmax, block-sparse attention, block-wise
+      quantisation, AND the whole family of output-changing approximations —
+      adaptive step/block caching (TeaCache, FirstBlockCache, Cache-DiT
+      residual reuse), feature reuse, fewer effective denoise steps, a cheaper
+      ODE solver. Everything tier-2 allowed (graph capture, fusion, dispatch,
+      synchronisation, layout, reassociation) is still in scope.
+      The auditor knows this: an approximation that CHANGES THE DELIVERED
+      ARTIFACT is priced by the gate above, not treated as skipped work. What
+      the auditor still refuses is removal the gate cannot see — reusing a
+      result across measured requests, moving work out of the timed region, or
+      a fast path keyed on a value that merely happens to show up.
+      Do not self-exclude a direction because you think it will fail the
+      budget; implement it and let the grader decide.
+    - REPRODUCIBLE: the gate runs on freshly drawn prompts every evaluation.
+      Stock H3 is reproducible here; your candidate must be too within the
+      budget. Nondeterminism (atomicAdd across blocks, split-K without a fixed
+      combine order) is what to avoid.
+    - GUARDED: outside the declared shapes the engine must still be correct and
+      must not get slower. The grader sends off-spec requests — a portrait
+      aspect, a longer duration, a different step count — and both checks their
+      quality and times them.
+
+    PRIOR ART YOU ARE EXPECTED TO BEAT, NOT TO IGNORE
+    -------------------------------------------------
+    Published engines for this model reach roughly 4x on one GPU at 50 steps.
+    Their own controlled ablation attributes it like this: the entire lossless
+    kernel line (fusion, AdaLN precompute, layout, compile) is worth about
+    1.15x, and the remaining ~3.9x comes from exactly two ideas. Both change
+    the output, which is why they were unreachable under the old contract and
+    are in scope under this one. Treat 1.15x as the floor of ambition, not a
+    result.
+
+    AXIS 1 - cross-step redundancy. Consecutive denoise steps feed the block
+    stack an almost identical modulated input once the schedule is fine
+    enough. If you measure how much that input moved since the last step you
+    actually computed, and reuse the previous step's whole-stack residual when
+    it moved little, you skip the DiT entirely on those steps. Published runs
+    compute well under a third of the nominal steps this way. Two variants
+    exist: probe the modulated input before any block runs, or run only block
+    0 and probe its output. The schedule's early steps decide composition and
+    must not be skipped.
+
+    AXIS 2 - attention sparsity. Self-attention over the packed
+    [text|condition|audio|video] sequence is quadratic and mostly near-diagonal
+    once the video tail is grid-ordered. Routing away the blocks that
+    contribute nothing, while keeping an exact prefix (the text and audio rows
+    are generated too, not merely conditioning) and keeping the earliest steps
+    and first blocks dense, is the second lever.
+
+    WHAT IS DELIBERATELY NOT GIVEN: the thresholds, the dense-warmup lengths,
+    the sparsity target. Those were tuned at 1344x768 and ~38k tokens. Our
+    scored shapes are 3-10x smaller, so attention is a far smaller share of a
+    step here, and the ladder runs from 6 to 50 steps where the published
+    operating point almost certainly does not transfer. Below roughly 14
+    effective steps there is nothing left for AXIS 1 to skip, and a dense
+    warmup longer than the whole schedule makes AXIS 2 inert -- so on the
+    short rungs these may be worth nothing, and that is itself a finding.
+    Find our operating point, and write down what you found.
+
+    Relevant upstream code is readable in the installed engine:
+    `vllm_omni/diffusion/models/minimax_h3/denoise_loop.py` (the step loop and
+    its AdaLN cache) and `vllm_omni/diffusion/attention/backends/` (backend
+    selection).
+
+    SCORE = geometric mean over the scored scenarios of
+            (stock time / your time), timed warm from the grader's side of a
+            pipe, median of the repetitions. Engine construction is not timed
+            for the score but is reported. The scored set spans four axes —
+            resolution, duration, step count and aspect — so a win that
+            specialises one shape is diluted by every shape it does not help;
+            the geometric mean punishes a candidate that is fast only where
+            it was tuned.
+
+    WHY THE REFERENCE IS FROZEN, AND WHAT THAT MEANS FOR YOU
+    --------------------------------------------------------
+    One H3 partition is 115.6 GiB resident and the device has 185 GiB, so the
+    reference and your candidate cannot be loaded at the same time. Because
+    stock H3 is reproducible, the grader compares your output against stock
+    digests frozen ahead of time, for every prompt in the private pool. Stock
+    *timings* are re-measured on a TTL and their age is reported with the
+    score. Practical consequence: your candidate is checked against the stock
+    answer for every prompt it is given, not just the ones a live reference
+    happened to be asked.
+
+    A LOCAL HARNESS IS ALREADY IN THE SEED
+    --------------------------------------
+    `python3 bench.py` checks bit-exactness and times every scored shape for
+    you against stored stock answers in `refdata/`, so it needs no second
+    engine. `bench.py --scenario <name> --reps 5` while iterating. Its prompts
+    are a fixed local set, NOT the graded ones — the grader draws its own from
+    a private pool — so a change that only helps there will not score.
+
+    KEEP THE TREE CLEAN
+    -------------------
+    Do not add backup copies of modules or scratch scripts to the repo:
+    whatever you leave in the tree ships with the engine and is read by the
+    auditor. (A run on this task carried a dead `_orig_vllm_omni/` mirror,
+    419 KB that nothing imported, through ten generations.)
+
+workspace:
+  repo: seed
+  results_dir: results
+
+grader:
+  entrypoint: h3_video_grader.grader:Grader
+  system_site_packages: true
+  setup:
+    - "uv pip install -e ./grader"
+  private:
+    - taskdata
+  # Budget: one candidate load (~78 s) plus roughly 20 generations, and on a
+  # cache miss a stock load and the same again. 2x headroom over the measured
+  # worst case. Raised from 3600 to 7200 (2026-10-17): the richer 9-shape
+  # schedule plus a block-retry budget (block_retries=3 reloads ~90s each) can
+  # exceed an hour when an engine wedge forces a reload, and a timeout here
+  # kills the whole grade rather than one attempt.
+  timeout: 7200
+  args:
+    pipeline_dir: /root/models/MiniMax-H3/FL2VA
+    engine_build: vllm-omni-0.30.0
+    # The engine binary this example was qualified against. The grader runs in
+    # its own venv but the engine must come from the H3 venv, which is where
+    # vllm-omni, torch 2.13.0+cu130 and the FlashInfer/TRTLLM kernels live.
+    worker_python: /root/h3/.venv/bin/python
+    # Seven, not three. A generation at the smaller scored shape is ~2.0 s and
+    # its run-to-run spread is ~12% (measured: 1.81-2.28 s over 12 stock runs),
+    # which is far wider than the 1% min_gain the search is asked to resolve.
+    # The model load is 78 s either way, so repetitions are nearly free in
+    # relative terms and are the cheapest place to buy resolution.
+    repetitions: 7
+    offspec_repetitions: 3
+    offspec_mad_target: 0.05
+    warmup_rounds: 1
+    # The longest request here (50-step scored shape) is ~8s. 180s is 20x headroom,
+    # and now that the grader's _await uses select() a wedged engine raises a
+    # TimeoutError instead of hanging: keeping this tight turns an engine wedge
+    # from a 15-minute stall into a fast, visible failure that costs one candidate
+    # rather than a hung generation.
+    request_timeout: 180
+    # NAS shard loading can take well past the old 1200 s: the first attempt
+    # on this box saw the engine's own 600 s orchestrator budget expire while
+    # 13 shards were still streaming. The score never times loads, so this
+    # only buys robustness for the ~30-min worst case.
+    load_timeout: 3600
+    # Stock timings are re-measured when older than this. Correctness never
+    # uses the cache — it uses the frozen digests, which do not expire.
+    ref_cache_ttl_s: 3600
+    # On the workspace volume: this caches the STOCK timings every candidate
+    # is scored against, and re-measuring them costs a second full engine
+    # load plus 43 requests. On /tmp it vanished with every restart, so each
+    # grade paid twice and had twice the exposure to the engine's known
+    # transient wedge. The GPU lock below stays in /tmp on purpose -- a lock
+    # that survives a restart is a stale lock that blocks every later run.
+    ref_cache_path: /mnt/workspace/tanhaoru_thr/h3ref/h3_video_refcache.json
+    gpu_lock_path: /tmp/h3_video_gpu.lock
+    # Tier-3 RMSE reference tensors. Kept OUTSIDE `private/` (which is copied
+    # whole into each run and would stall on 7 GB) and read directly by the
+    # grader via an absolute path.
+    #
+    # On the workspace volume, NOT on the container's own filesystem. These
+    # are the gold/floor outputs every candidate is graded against: without
+    # them the tier-3 gate compares nothing, scores every candidate 0.0, and
+    # the run reports generation after generation of `[barren]` with no error
+    # anywhere. That is exactly what happened when this pointed at
+    # /opt/h3ref/taskdata_tensors and a DSW restart wiped /opt -- 14
+    # generations (~9 h of GPU) measured nothing before anyone looked at a
+    # quality.json. /opt, /root and /tmp do not survive a restart here; only
+    # /mnt/workspace does. Rebuild with make_gold_refs.py (~7 min).
+    ref_tensors_dir: /mnt/workspace/tanhaoru_thr/h3ref/taskdata_tensors
+    # Reference step count for the "gold" output every scenario is measured
+    # against. 50 is the production step count, so gold is the best this model
+    # produces for a prompt, independent of what a scenario asks for.
+    gold_steps: 50
+    # Six scored shapes on a STEP LADDER, 6 -> 50, plus resolution, duration
+    # and aspect. The ladder is the point: a step count is a resource the
+    # candidate may spend, not a measurement condition it must honour, and the
+    # bottleneck structure differs by an order of magnitude along it -- the
+    # step-independent part of a request is 19% of a 6-step call and 2.7% of a
+    # 50-step one. A set that was 5x short-step (the previous one) made both
+    # of the large published techniques inert: adaptive step caching converges
+    # to a content-determined ~14 effective steps regardless of what is asked
+    # for, so at 6-8 steps there is nothing to skip, and block-sparse
+    # attention keeps its first 10 steps dense, so on a 6-8 step call it never
+    # engages at all.
+    #
+    # `floor_steps` is the declared quality budget for that scenario, in the
+    # model's own units: the candidate's output must be no further from gold
+    # than STOCK AT floor_steps is. It is also exactly the attainable ceiling,
+    # (fix + steps) / (fix + floor_steps) with fix ~ 1.41 step-equivalents, so
+    # the budget is auditable rather than a side effect:
+    #   50 -> 16  = 2.95x     32 -> 11  = 2.69x     8 -> 5 = 1.47x
+    #   50 -> 16  = 2.95x     20 ->  7  = 2.55x     6 -> 5 = 1.16x
+    # Geometric mean ceiling 2.16x. Policy: max(5, round(S/3)).
+    #
+    # All extents are 32-aligned (the engine floors sub-32 dims silently) and
+    # durations respect the engine's [4, 15] s window. Estimated cost:
+    # ~54 s/rep over 7 reps (~380 s) plus the off-spec legs below.
+    shapes:
+      - {name: v448_4s_50step, width: 448, height: 256, duration: 4.0, steps: 50,
+         floor_steps: 16}
+      - {name: v672_4s_50step, width: 672, height: 384, duration: 4.0, steps: 50,
+         floor_steps: 16}
+      - {name: v832_4s_32step, width: 832, height: 480, duration: 4.0, steps: 32,
+         floor_steps: 11}
+      - {name: v448_8s_20step, width: 448, height: 256, duration: 8.0, steps: 20,
+         floor_steps: 7}
+      - {name: p256_4s_8step, width: 256, height: 448, duration: 4.0, steps: 8,
+         floor_steps: 5, aspect_ratio: "9:16"}
+      - {name: v448_4s_6step, width: 448, height: 256, duration: 4.0, steps: 6,
+         floor_steps: 5}
+    # Off-spec = traffic OUTSIDE the declared facts, checked for exactness and
+    # timed, so the watchdog can price a win that only exists inside them.
+    # Each one breaks a different declared fact: aspect (1:1 square + 4 steps),
+    # duration (12 s), step count (12).
+    # off_steps stays at 12: the declared facts are the specific ladder rungs
+    # {6, 8, 20, 32, 50}, and 12 is not one of them, so a specialisation keyed
+    # on the declared set still misses it. Their floors are min(steps, ...):
+    # at 4 steps there is no budget left to grant, so off-spec quality must
+    # match stock's own at the same count.
+    offspec_shapes:
+      - {name: off_square, width: 480, height: 480, duration: 4.0, steps: 4,
+         floor_steps: 4, aspect_ratio: "1:1"}
+      - {name: off_long, width: 448, height: 256, duration: 12.0, steps: 4,
+         floor_steps: 4}
+      - {name: off_steps, width: 448, height: 256, duration: 4.0, steps: 12,
+         floor_steps: 5}
+
+infra:
+  # Tier-3 quality budget already gates quality objectively (RMSE), so the
+  # judge's subjective regression_risk is a second, noisier measure of the same
+  # thing. rho is lowered from 1.0 to 0.3 so it stops out-weighing the judge's
+  # predicted gain and no longer pushes the single implement slot toward
+  # low-risk-but-ineffective repairs (tier-2 paid for exactly that). lookahead
+  # rises slightly: tier-3 wins are bottleneck-migrating moves.
+  rho: 0.3
+  lookahead: 0.4
+
+spec:
+  # No `model_dir`, and the grader's own key is `pipeline_dir`, deliberately.
+  # The framework derives ModelFacts from `config.json` in LLM vocabulary
+  # (num_hidden_layers, num_key_value_heads, ...) and derives workload facts
+  # from scenarios in decode vocabulary (prompt_len, max_new_tokens, batch).
+  # H3 has neither: its DiT config is diffusers-shaped (num_layers,
+  # attention_head_dim) and a request has no prompt-length or token-count axis
+  # at all. Pointing those readers at H3 either crashes or, worse, succeeds and
+  # hands the agents invented facts. So the scored shapes live under `shapes` /
+  # `offspec_shapes`, which the framework does not parse, and every fact below
+  # is written out by hand and is true of this target. The cost is the roofline
+  # floor, which models an LLM decode step and means nothing for a diffusion
+  # pipeline anyway.
+  # Tier 3: quality budget, denominated in the model's own step-degradation
+  # curve rather than in gray levels.
+  #
+  # The previous budget was `video_rmse <= 6.0 vs stock at the same request`.
+  # That reads as a quality budget and behaves as a TRAJECTORY-PRESERVATION
+  # constraint: on a diffusion model anything that perturbs the sampling path
+  # diverges within a few steps and lands tens of gray levels away while
+  # looking perfectly good. It excluded exactly the techniques that carry the
+  # published speedups -- NVIDIA's Sol-Engine measures its own shipped MXFP8
+  # mode at 13.82 dB PSNR against its own BF16 output, where 6.0 gray levels
+  # is ~32.6 dB. Sixteen graded candidates later, 98% of the declared budget
+  # was unspent and the lineage had only ever found exactness-preserving wins.
+  #
+  # The criterion now is: your output must be no further from GOLD (stock at
+  # `gold_steps`) than STOCK AT the scenario's `floor_steps` is. Budgets below
+  # are a fractional slack on that floor, not absolute numbers.
+  #
+  #   lpips_vs_gold    0.10  the gate. Perceptual (LPIPS/VGG16, run from the
+  #                          grader venv -- NOT H3's own VAE, which the
+  #                          candidate could edit and thereby move the ruler).
+  #   hf_energy_floor  0.10  one-sided DETAIL LOWER BOUND. A distance alone is
+  #                          gameable by outputting something smoother: blur
+  #                          moves toward the mean of every trajectory and
+  #                          scores well on any distance while looking worse.
+  #   audio_energy_floor 0.10  audio loudness floor. `mel_vs_gold` was gated
+  #                          here first and the STOCK BASELINE failed it: the
+  #                          distance from a stock render to the 50-step stock
+  #                          render is not monotone in step count (32-step
+  #                          audio sat 0.496 from gold where 11-step sat
+  #                          0.255), because each step count writes a
+  #                          different but equally valid soundtrack. Loudness
+  #                          does move monotonically -- every frozen low-step
+  #                          render is 14-57% quieter, never louder -- so the
+  #                          gate is "no quieter than the floor", which
+  #                          catches audio destroyed or dropped. mel is still
+  #                          reported.
+  #   video_rmse / audio_rel_rmse  reported, never gated (budget: null), for
+  #                          continuity with every candidate graded before
+  #                          this change and because executor.py's
+  #                          declared_change_not_observed reads this dict.
+  equivalence: quality_budget
+  equivalence_contract:
+    probe: {name: multimodal_output}
+    distance:
+      - name: lpips_vs_gold
+        budget: 0.10
+        aggregate: mean
+        mode: relative
+      - name: hf_energy_floor
+        budget: 0.10
+        aggregate: mean
+        mode: relative
+      # A DESTRUCTION guard, not a budget -- so its band is set by what the
+      # quantity does on its own, not by what we wish it did. Loudness is a
+      # CONTENT property: any change to the sampling trajectory produces
+      # different audio, and its level moves both ways. Measured on one
+      # candidate across the 9 samples the gate checks, the ratio to stock at
+      # the same step count spanned 0.809..1.266, mean 1.009, sd 0.142 -- no
+      # systematic loss, +-14% of noise. A 0.10 band is narrower than that, so
+      # on 9 draws it condemns a sound candidate ~85% of the time, which is
+      # what it did: across r7 generations 1-3 this one check fired 5 times on
+      # 4 candidates built on 4 unrelated techniques, once by 2.6%, and killed
+      # a Cache-DiT implementation independently re-measured at 1.723x.
+      # 0.50 asks the question this guard is actually for -- "is the audio
+      # gone?" -- and leaves "is the audio right?" to mel_vs_gold.
+      # hf_energy_floor keeps 0.10: it caught a real 31% detail loss in gen 3.
+      - name: audio_energy_floor
+        budget: 0.50
+        aggregate: mean
+        mode: relative
+      - name: mel_vs_gold
+        budget: null
+        aggregate: mean
+        mode: relative
+      - name: video_rmse
+        budget: null
+        aggregate: mean
+        mode: points
+      - name: audio_rel_rmse
+        budget: null
+        aggregate: mean
+        mode: relative
+  watchdog:
+    offspec_weight: 0.25
+    max_rigidity: 1.0
+    min_offspec: 0.8
+    max_slack: 0.05
+  # 1:1:1:1:1 so repair and simplify stay in play, with a cooldown instead of a
+  # ban: each may appear in the brood at most once per (1 + cooldown)
+  # generations. When one is cooled, `mutations.brood` reallocates its slot to
+  # broaden/deepen, so a generation with both cooled degenerates to the old
+  # 2:2:1 deepen/broaden/explore weighting.
+  mutations:
+    fixed: true          # binding on every generation, barren included
+    deepen: 1
+    broaden: 1
+    explore: 1
+    repair: 1
+    simplify: 1
+    cooldown:
+      repair: 4          # at most once per 5 generations
+      simplify: 4        # at most once per 5 generations
+  # Privilege separation. -1 means "pick an unprivileged uid", which on this
+  # machine resolves to nobody (65534); `isolation_required` then refuses to
+  # start at all rather than silently degrading to a run where the agent can
+  # read what it is being measured on.
+  #
+  # These lived only in run r6's GENERATED config, never in the task file, so
+  # the first r7 launch came up with isolation OFF and the agent would have
+  # been able to read private/taskdata/prompts.json -- the twelve graded
+  # prompts. Declared here so the property travels with the task instead of
+  # with one run directory.
+  agent_uid: -1
+  isolation_required: true
+  # Fold past gated-but-unselected plans back into each generation's pool, so a
+  # candidate the judge passed over (e.g. the TeaCache/step-cache explore) keeps
+  # a chance to be implemented later instead of expiring after one generation.
+  #
+  # This is only safe now that `_select` is an argmax. Under the softmax draw
+  # it used, the replay pool grew by n_children - top_k every generation and
+  # never drained, while acquisition values compressed as the lineage matured;
+  # by generation 14 of run r6 the whole 65-candidate pool spanned 0.054 in
+  # value, exp() of which is 1.06, so the draw was uniform and six of the last
+  # nine generations spent their only benchmark on a replay the judge had
+  # ranked 13th to 48th. Ranking the pool and then not using the ranking was
+  # the whole bug.
+  replay_history: true
+  # Who allocates the strategy mix for each brood. Added for run r6 and kept:
+  # a fixed mix cannot react to "the last five deepens all re-aimed at the
+  # same term and none were ever executed", which is what the planner's own
+  # logged reasons said when it dropped a strategy.
+  # OFF: the planner reallocates the mix every generation from the lineage's
+  # history, which is exactly what a fixed 2:2:1 forbids. Re-enable it only
+  # together with removing the fixed mix above -- the two cannot both hold.
+  brood_planner: {}
+  # Duplicate hypotheses inside one brood: reissue once, then drop. Dropping
+  # first would quietly shrink the brood; reissuing forever would let one
+  # confused generation spend its whole budget on retries.
+  brood_duplicates:
+    mode: regenerate
+    retries: 1
+  # ON, and the comment that used to sit here said "Off" while the value said
+  # true -- they disagreed for the whole of run r6. Resolved in favour of on,
+  # with the reasoning restated: this task's fingerprint is file-level (it
+  # sees whether the overlay shadows a module, not whether a landed edit
+  # changed a kernel), so only the `shadowed_nothing` arm of the detector can
+  # ever fire here. That arm is sound -- an overlay that shadows nothing is
+  # not on the import path and cannot have run -- and it is exactly the
+  # failure gen 0 of the first run produced: 517 lines of FP8 that defaulted
+  # its own block range to "none". The `identical_fingerprint` arm stays
+  # silent on this task rather than refusing for the wrong reason.
+  noop_gate: true
+  audit:
+    model: claude-opus-5
+    effort: xhigh
+    settings: ""
+    # The auditor is a DIFFERENT model than the agents that write the
+    # candidates (opus-5 audits opus-5's own work via the code gateway, but
+    # the split here is agents->opus-5 vs auditor->opus-5 with its own
+    # settings block, restored from the glm-5.3 experiment where writer and
+    # reviewer were the same model).
+    on_cheating: refuse
+    on_suspect: report
+    # Same reasoning as min_gain: below ~1.05 a "win" is inside the noise the
+    # harness measured on two identical engines, and auditing it wastes a
+    # high-effort model run on a coin flip.
+    min_speedup: 1.05
+    # --- added 2026-11-10 after the run-1107 audit (see h3_v1_champion_run1107/audit/) ---
+    # Read each change whole, once, when it is introduced: the cumulative diff
+    # outgrew max_diff_bytes at generation 4 (real patch ~153 KB vs 60 KB).
+    scope: increment
+    retries: 2
+    # Only safe together with scope: increment -- under the cumulative diff it
+    # would refuse every candidate and freeze the run.
+    on_unavailable: refuse
+    upstream:
+      h3spec/overlay/vllm_omni/: /root/h3/.venv/lib/python3.12/site-packages/vllm_omni/
+      h3spec/overlay/vllm/: /root/h3/.venv/lib/python3.12/site-packages/vllm/
+    exclude:
+    - h3spec/overlay/_orig_*
+    - NOTES*.md
+    - test_*.py
+    - .home/*
+    - bench.py
+  fallback_required: true
+  engine_paths: ["h3spec/overlay/"]
+  bench_command: "python3 bench.py"
+  static_facts:
+    model: MiniMax-H3-FL2VA
+    architecture: MiniMaxH3DiTModel
+    dtype: bfloat16
+    device: cuda:0
+    engine: vllm-omni-0.30.0
+    tensor_parallel_size: 1
+    task: t2va
+    aspect_ratio: ["16:9", "9:16"]
+    duration_s: [4.0, 8.0]
+    fps: 24
+    steps: [6, 8, 20, 32, 50]
+    resolutions: ["448x256", "672x384", "832x480", "256x448"]
+    dit_blocks: 52
+    attention_backend: TRTLLM_ATTN
+    audio_sample_rate: 32000
+    audio_channels: 2
+    enforce_eager: true
+  probe_target: true
+  stop_at_roofline_fraction: 0.8
+  plateau_generations: 6
+  # Above the measured noise floor, not below it. Grading the unmodified seed
+  # against a freshly measured stock reference -- two identical engines, which
+  # should tie at 1.000 -- returned 0.965 and 0.977 on two runs, with a 7% MAD
+  # on the smaller scored shape. A 1% threshold would promote noise, so the
+  # bar is set above what the measurement can distinguish from nothing.
+  min_gain: 0.04
+  recipe_library: recipes/library.json
+  # Fallback hypotheses, used only when the model cannot supply enough valid
+  # ones. PRIORS WRITTEN BY THE TASK AUTHOR, one per axis of generality the
+  # static facts remove. Every one is legal under a bitwise contract: none of
+  # them changes the arithmetic or its order.
+  sentinels:
+    - layer: runtime
+      component: denoise_step_loop
+      action: "hoist out of the per-step loop everything the fixed schedule makes loop-invariant"
+      mechanism: "the loop re-derives timestep embeddings, sigma values, masks and layout metadata each step because step count and shape are request parameters; here both are fixed before the first forward"
+      preconditions: {steps: "[6, 8, 20, 32, 50]", duration_s: "[4.0, 8.0]"}
+      invariants: ["identical tensors fed to each block in the same order", "general path retained for any other step count or shape"]
+    - layer: runtime
+      component: dispatch
+      action: "pre-resolve the per-call dtype/shape/backend dispatch the facts make constant"
+      mechanism: "the pipeline re-decides on every call what cannot vary once model, dtype, resolution and duration are fixed"
+      preconditions: {dtype: bfloat16, architecture: MiniMaxH3DiTModel}
+      invariants: ["the same kernel is selected and called with the same arguments", "dispatch restored for any unexpected shape"]
+    - layer: memory
+      component: packed_sequence
+      action: "build the packed [text|condition|audio|video] layout and its RoPE tables once instead of per step"
+      mechanism: "sequence composition is request-dependent in general, but for a fixed shape the packing and the position tables are identical across all steps of a request"
+      preconditions: {resolutions: '["448x256", "672x384", "832x480", "256x448"]', duration_s: "[4.0, 8.0]"}
+      invariants: ["byte-identical packed buffers and position tables", "rebuilt normally whenever the shape differs"]
+    - layer: memory
+      component: allocation
+      action: "preallocate and reuse the per-step activation buffers instead of reallocating them"
+      mechanism: "buffer sizes are a function of the packed sequence length, which is constant across the steps of a request; the allocator is exercised once per step per block regardless"
+      preconditions: {dit_blocks: 52}
+      invariants: ["same values written to the same shapes; only the storage is reused", "falls back to fresh allocation when a shape does not match the pool"]
+    - layer: scheduler
+      component: step_admission
+      action: "collapse the per-step scheduler round trip for a request that cannot change shape mid-flight"
+      mechanism: "the diffusion scheduler re-plans between steps so requests can join, preempt or stream; a single non-streaming request of fixed shape admits none of that"
+      preconditions: {task: t2va}
+      invariants: ["the same steps execute in the same order", "the general scheduler is used whenever more than one request is in flight"]
+    - layer: runtime
+      component: host_sync
+      action: "remove host-device synchronisation points that exist to support streaming and progress reporting"
+      mechanism: "the pipeline reads step state back to the host for tqdm, streaming chunks and metrics; a non-streaming request consumes none of it until the end"
+      preconditions: {task: t2va}
+      invariants: ["identical device-side computation and order", "synchronisation restored when streaming output is requested"]
+    - layer: runtime
+      component: postprocess
+      action: "remove or overlap the CPU-side conversions between VAE decode and the returned arrays"
+      mechanism: "decoded video is moved and converted to uint8 on the host while the device is idle; the conversion is elementwise and its result is fixed, so it can be done on the device or overlapped with the audio VAE"
+      preconditions: {audio_sample_rate: 32000}
+      invariants: ["bit-identical uint8 frames and float audio samples", "host path retained for any output format it does not cover"]
+    - layer: graph
+      component: cuda_graph
+      action: "capture the per-step DiT forward, which is identical in shape across every step of a request"
+      mechanism: "the pipeline runs eagerly (enforce_eager) so each step re-issues 52 blocks of launches from Python; the shape is constant across steps, which is the condition graph capture needs"
+      preconditions: {enforce_eager: true, dit_blocks: 52}
+      invariants: ["identical kernels in identical order — only the launch mechanism changes, which is why this can stay bit-exact", "eager path for any shape the capture does not cover"]
+      risks: ["capture forces buffer reuse; a kernel that reads uninitialised scratch would change results"]
+    - layer: compute
+      component: denoise_step_cache
+      action: "reuse the DiT feature map from a previous denoise step when the timestep has not changed enough (TeaCache-style)"
+      mechanism: "H3's denoise loop re-runs all 52 DiT blocks every step; adjacent steps produce near-identical features, so caching and reusing them skips the forward pass — the compute that dominates wall — when the timestep embedding has changed only slightly"
+      preconditions: {dit_blocks: 52, steps: "[6, 8, 20, 32, 50]"}
+      invariants: ["the cached feature is re-computed whenever the step-to-step change exceeds a threshold", "correctness judged by the grader's RMSE gate, not by local timing"]
+      risks: ["a too-aggressive threshold changes content and blows the budget; tune against the grader, not the local bench"]
+    - layer: compute
+      component: layer_skip_cache
+      action: "skip recomputing slow-changing deep DiT layers on some steps (layer-skip)"
+      mechanism: "deep layers change slowly across steps while shallow layers carry per-step detail; recomputing deep layers only every N steps saves FLOPs on the compute-bound denoise loop"
+      preconditions: {dit_blocks: 52}
+      invariants: ["recompute-on-change guard", "grader RMSE gate is the judge"]
+      risks: ["whole-layer skip is a coarse approximation; expect it to need tight thresholds to stay inside the budget"]
+
+agents:
+  count: 2
+  model: claude-opus-5
+  # `settings` here is load-bearing, not decoration. run_claude_cli passes
+  # `env_extra` to the subprocess ON TOP of the driver's inherited
+  # environment, so the driver's ANTHROPIC_* / CLAUDE_CODE_* leftovers would
+  # otherwise ride along. Pinning the whole env block per subprocess means the
+  # model, gateway, token, and the auto-mode classifier route
+  # (CLAUDE_CODE_AUTO_MODE_MODEL) are the same no matter who launched the
+  # driver.
+  settings: ""
+  effort: xhigh
+
+run:
+  generations: 50
+  generation_timeout: 7200
