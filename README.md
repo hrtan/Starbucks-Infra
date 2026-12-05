@@ -117,6 +117,12 @@ of 22.85 chunks/ep (914 chunks / 40 ep); FastWAM scales the tier-3 measured stoc
 (1.82 s) by the chunk-time ratio (39/101).  
 </sub>
 
+
+---
+
+
+
+
 > **How to read these numbers**: everything was measured on the reference machine (one
 > GB200 / NVIDIA Grace ARM CPU). Speedups are hardware-specific — on a different machine
 > the bottleneck moves, and so does the achievable multiplier; the only thing that
