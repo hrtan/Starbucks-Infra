@@ -1,225 +1,191 @@
 <h1 align="center">☕ Starbucks-Infra</h1>
 
-<p align="center"><b>One coffee. Up to 400× faster inference.</b></p>
-<p align="center"><sub>Your personal infra engineer — any model × any device × any inference framework</sub></p>
+<p align="center"><b>一杯咖啡的成本，至多 400× 的推理加速。</b></p>
+<p align="center"><sub>你的专属 infra 工程师 —— 任意模型 × 任意设备 × 任意推理框架</sub></p>
 
-<p align="center"><sub>🎓 Built by a team from HKU · CUHK · Tsinghua · MIT and other institutions</sub></p>
-
-<p align="center"><sub><a href="README.md">简体中文</a> · <b>English</b></sub></p>
+<p align="center"><sub>🎓 来自港大 · 港中文 · 清华 · MIT 等机构的团队</sub></p>
 
 <p align="center">
-  <a href="#evolution-results">Results</a> ·
-  <a href="#running-it-all-delegated-to-an-agent">Running it</a> ·
-  <a href="#building-your-own-acceleration-example">Build your own example</a> ·
-  <a href="#docs">Docs</a>
+  <a href="#进化成绩">进化成绩</a> ·
+  <a href="#运行全部交给-agent">运行</a> ·
+  <a href="#构建你自己的加速-example">自建 example</a> ·
+  <a href="#文档">文档</a>
 </p>
 
-**Starbucks-Infra** (code package `bayes-evolve`) is a **harness system built on top of
-Claude Code**. Its mission: **systematically accelerate inference for any model ×
-framework × device combination you run, at minimal cost** — vLLM, llama.cpp, diffusers,
-or a custom world model can all be the target. It organizes cheap LLM agents into a
-generational evolution loop, scored solely on **measured wall-clock speedup**. The
-mainline is **lossless** (output tokens unchanged); **lossy** evolution within a quality
-budget is also supported (success rate / accuracy / perceptual metrics stay within budget).
+**Starbucks-Infra**（代码包名 `bayes-evolve`）是一个**构建在 Claude Code 之上的 harness
+系统**，使命是：**用最低的成本，系统性地加速你手里任意「模型 × 推理框架 × 设备」组合的
+推理**——vLLM、llama.cpp、diffusers、自研世界模型，都可以是优化目标。它把便宜的大模型
+agent 组织成一代代的进化循环，以**实测墙钟加速比**为唯一分数。主线是**无损**（输出逐
+token 不变）；也支持质量预算内的**有损**进化（成功率 / 精度 / 感知指标守住预算即可）。
 
-**Our position differs from most infra work**: we don't focus on designing or accelerating
-individual kernels or local components — we've found that pushing a local optimization to
-its limit often yields almost no speedup once it's back in the full system, and can even
-drag it down (the bottleneck simply isn't there, or the gain gets eaten by dispatch,
-synchronization, and layout-conversion overhead). What we do is **system-level,
-measurement-driven specialization**: first measure exactly where this machine, this model,
-this workload spends its time, then attack only what sits on the critical path. The goal
-is to give everyone **their own infra engineer** — for the cost of one Starbucks,
-accelerate **any model + any device + any inference framework**. We don't rely on
-expensive LLMs like Claude or OpenAI — the cheapest models at current pricing
-(**qwen-3.8-flash / qwen4-35B-A3B / DeepSeek-v4.1-Flash**, etc.) are all you need.
+**我们的定位与当前大多数 infra 工作不同**：我们不专注于 kernel 或局部 component 的设计
+与加速——我们发现，把局部加速到极致，放回整个系统后往往几乎不会提速，甚至还有拖累
+（瓶颈根本不在那里，或者收益被分发、同步与布局转换的开销吃掉）。我们做的是**系统级、
+测量驱动的特化**：先测清这台机器、这个模型、这份负载的时间到底花在哪，再只攻关键路径
+上的项。目标是让每个人拥有**自己的 infra 工程师**——只用一杯星巴克的成本，给自己的
+**任意模型 + 任意设备 + 任意推理框架**加速。我们不依赖Claude、OpenAI 这类非常昂贵的大模型——只需要使用当前定价最便宜的
+**qwen-3.8-flash / qwen4-35B-A3B / DeepSeek-v4.1-Flash** 等等。
 
-## Evolution results
 
-Split by domain; within each domain, **lossless/near-lossless** and **lossy (quality-budget)**
-results are kept separate. Units in "Before → After" are unified: **Robotics = episode
-inference time, LLM = tok/s, content generation = time per video/image** (stock → champion,
-representative shape; the headline speedup is the geomean over all scored shapes; derived
-values are marked ≈, see footnotes).
 
-**The equivalence contract has three tiers** (the "lossless / near-lossless / lossy" labels
-in the tables come from these):
+## 进化成绩
 
-- **tier-1 · bit-exact raw outputs**: raw outputs such as logits must match bit-for-bit —
-  the strictest tier. In practice, even the same model on the same machine often disagrees
-  with itself across two runs because of floating-point error, so the framework keeps a
-  tiny tolerance (1e-4) and measures the engine's self-noise first.
-- **tier-2 · decode-exact artifacts (the lossless mainline)**: only the delivered artifact
-  matters — identical token IDs, identical pixel values, identical action bytes. As long as
-  the output bits don't change, the underlying computation is free to change. This tier
-  also requires **measuring the machine's inference noise up front** to confirm the stock
-  engine is reproducible.
-- **tier-3 · quality budget (lossy)**: outputs may change, but a set of **hard benchmark
-  problems** guards quality — success rate / accuracy / perceptual metrics must not fall
-  outside the budget (e.g., LIBERO success-rate drop ≤5 points, zero MMLU loss). The
-  biggest speedups come from this tier.
+按领域拆分，每个领域内**无损/近无损**与**有损（质量预算）**分开。
+"加速前 → 后"统一单位：**Robotics = episode 推理耗时，LLM = tok/s，内容生成 = 单次视频/图片耗时**
+（stock → 冠军，代表性 shape；头条加速比是全部计分 shape 的几何平均；换算值标 ≈，见脚注）。
+
+**等价性契约分三档**（表中"无损 / 近无损 / 有损"标签由此而来）：
+
+- **tier-1 · 原始输出 bit 一致**：要求 logits 等原始输出逐位相同，最严的一档。但实际上
+  同一台机器、同一个模型推理两次，都常常因为浮点误差对不上——所以框架留了极小容差
+  （1e-4），并会先实测引擎的自噪声。
+- **tier-2 · 逐解码产物一致（无损主线）**：只看最终交付物——token-id 一致、像素值一致、
+  action 字节一致；输出逐位不变的前提下，底层计算随便改。同样需要**提前测一遍机器的
+  推理噪声**，确认 stock 引擎自身可复现，这一档才成立。
+- **tier-3 · 质量预算（有损）**：允许改变输出，但选一组**难的 benchmark 题目**守住质量——
+  成功率 / 精度 / 感知指标不得跌出预算（如 LIBERO 成功率降 ≤5 点、MMLU 零损失）。
+  更大的加速空间来自这一档。
 
 ### 🤖 Robotics
 
-**Lossless (`token_exact`: bit-identical outputs)**
+**无损（`token_exact`：输出逐位一致）**
 
-| Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
+| 模型 | 推理设备 | 推理框架 | 加速比 | 加速前 → 后（实测） | 版本 | trajectory / 冠军下载 |
 |---|---|---|---|---|---|---|
-| LingBot-VA (LIBERO-Long video-action world model) | GB200 | `wan_va` (PyTorch DiT) | **8.77×** (reached in 5 gens) | episode inference: ≈197 s → ≈22 s⁵ | v3 | — |
-| FastWAM (LIBERO world-action model) | GB200 | `fastwam` (PyTorch MoT) | **2.57×** | episode inference: 1.82 s → ≈0.70 s⁵ | v3 | — |
+| LingBot-VA（LIBERO-Long 视频-动作世界模型） | GB200 | `wan_va`（PyTorch DiT） | **8.77×**（5 代达成） | episode 推理：≈197 s → ≈22 s⁵ | v3 | — |
+| FastWAM（LIBERO 世界-动作模型） | GB200 | `fastwam`（PyTorch MoT） | **2.57×** | episode 推理：1.82 s → ≈0.70 s⁵ | v3 | — |
 
-**Lossy (tier-3: LIBERO success-rate budget, graded on real rollouts)**
+**有损（tier-3：LIBERO 成功率预算，真实 rollout 评分）**
 
-| Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
+| 模型 | 推理设备 | 推理框架 | 加速比 | 加速前 → 后（实测） | 版本 | trajectory / 冠军下载 |
 |---|---|---|---|---|---|---|
-| LingBot-VA (LIBERO-Long) | GB200 | `wan_va` | **400.6×** (gen 48, 494 calls) | episode inference: 285.1 s → 0.71 s¹ | v3 | — |
-| FastWAM (LIBERO-10) | GB200 | `fastwam` | **6.75×** (success rate 100% → 100%) | episode inference: 1.82 s → 0.27 s | v4 | — |
+| LingBot-VA（LIBERO-Long） | GB200 | `wan_va` | **400.6×**（gen 48，494 次调用） | episode 推理：285.1 s → 0.71 s¹ | v3 | — |
+| FastWAM（LIBERO-10） | GB200 | `fastwam` | **6.75×**（成功率 100% → 100%） | episode 推理：1.82 s → 0.27 s | v4 | — |
 
 ### 💬 LLM
 
-**Lossless / near-lossless**
+**无损 / 近无损**
 
-| Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
+| 模型 | 推理设备 | 推理框架 | 加速比 | 加速前 → 后（实测） | 版本 | trajectory / 冠军下载 |
 |---|---|---|---|---|---|---|
-| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | PyTorch eager + C kernels | **3.05×** | 4.6 → 16.0 tok/s (b1) | v2 | — |
-| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | llama.cpp | **2.45×**² | 10.7 → 38.3 tok/s (b1 long generation) | v2 | — |
-| Qwen3.8-Flash-Next (NVFP4) | GB200 | vLLM 0.32 | **1.13×** (fully lossless) | 4k prefill: ≈8.5k → 10.2k tok/s (1.20×)<br>16k decode: ≈343 → 397 tok/s (1.16×) | v3 | — |
+| Qwen2.5-0.5B | ARM CPU（NVIDIA Grace，1 线程） | PyTorch eager + C kernels | **3.05×** | 4.6 → 16.0 tok/s（b1） | v2 | — |
+| Qwen2.5-0.5B | ARM CPU（NVIDIA Grace，1 线程） | llama.cpp | **2.45×**² | 10.7 → 38.3 tok/s（b1 长生成） | v2 | — | 
+| Qwen3.8-Flash-Next（NVFP4） | GB200 | vLLM 0.32 | **1.13×**（完全无损） | 4k prefill：≈8.5k → 10.2k tok/s（1.20×）<br>16k decode：≈343 → 397 tok/s（1.16×） | v3 | — |
 
-**Lossy (accuracy budget)**
+**有损（精度预算）**
 
-| Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
+| 模型 | 推理设备 | 推理框架 | 加速比 | 加速前 → 后（实测） | 版本 | trajectory / 冠军下载 |
 |---|---|---|---|---|---|---|
-| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | llama.cpp | **4.45×**³ (accuracy 100%) | 2.7 → 12.3 tok/s (b1) | v3 | — |
-| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | PyTorch eager + C kernels | **3.64×** (MMLU budget 0%, lossless in practice) | 3.1 → 10.7 tok/s (b1) | v2 | — |
+| Qwen2.5-0.5B | ARM CPU（NVIDIA Grace，1 线程） | llama.cpp | **4.45×**³（精度 100%） | 2.7 → 12.3 tok/s（b1） | v3 | — |
+| Qwen2.5-0.5B | ARM CPU（NVIDIA Grace，1 线程） | PyTorch eager + C kernels | **3.64×**（MMLU 预算 0%，实际无损） | 3.1 → 10.7 tok/s（b1） | v2 | — | 
 
-### 🎬 Content generation
+### 🎬 内容生成
 
-**Lossy (step-degradation / perceptual budget)**
+**有损（步数退化 / 感知预算）**
 
-| Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
+| 模型 | 推理设备 | 推理框架 | 加速比 | 加速前 → 后（实测） | 版本 | trajectory / 冠军下载 |
 |---|---|---|---|---|---|---|
-| MiniMax-H3 (SOTA 4-step deployment, video+audio) | GB200 | vLLM-Omni + FastH3-VSA | **22.2×** vs original stock⁴ | 1344×768 12s video: 566 s → 25.5 s | v3 | — |
-| Qwen-Image-2.1 | GB200 | diffusers | **3.04×** (LPIPS + CLIP perceptual budget) | 1024² 20-step image: 1.67 s → 0.44 s | v3 | — |
+| MiniMax-H3（SOTA 4-step 部署，视频+音频） | GB200 | vLLM-Omni + FastH3-VSA | **22.2×** vs 原始 stock⁴ | 1344×768 12s 视频：566 s → 25.5 s | v3 | — |
+| Qwen-Image-2.1 | GB200 | diffusers | **3.04×**（LPIPS + CLIP 感知预算） | 1024² 20-step 生图：1.67 s → 0.44 s | v3 | — |
 
 <sub>
-¹ Episode inference time (simulator excluded), equivalent to 12.5 s → 31 ms per chunk;
-gate: LIBERO-Long success-rate drop ≤5 points (measured 85%→85%, 90%→100%). Champion
-package: `examples/lingbot_va_quality/champions/400x/`.<br>
-² Decode-step geomean metric; end-to-end paired re-measurement ≈2.0×.<br>
-³ Stacked evolution: seeded from the v2 lossless champion (2.45×); accuracy-gate budget 5%,
-measured 100%.<br>
-⁴ The seed already includes 4-step distillation + VSA (566 s → 39.9 s); evolution adds
-another **1.56×** on top of the SOTA seed (39.9 s → 25.5 s), 22.2× vs the original stock
-in total.<br>
-⁵ Derived values: lossless runs are scored per generation request / action chunk; episode
-times are converted from measured per-chunk times — LingBot-VA uses the LIBERO-Long average
-of 22.85 chunks/ep (914 chunks / 40 ep); FastWAM scales the tier-3 measured stock episode
-(1.82 s) by the chunk-time ratio (39/101).
+¹ episode 推理耗时（不含模拟器），折合 12.5 s → 31 ms／chunk；门为 LIBERO-Long
+成功率降 ≤5 点（实测 85%→85%、90%→100%）。冠军包见
+`examples/lingbot_va_quality/champions/400x/`。<br>
+² decode-step 几何平均指标；端到端配对复测约 2.0×。<br>
+³ 叠加进化：种子为 v2 无损冠军（2.45×）；精度门预算 5%，实测 100%。<br>
+⁴ 种子已含 4-step 蒸馏 + VSA（566 s → 39.9 s）；进化在 SOTA 种子之上再提 **1.56×**
+（39.9 s → 25.5 s），合计对原始 stock 22.2×。<br>
+⁵ 换算值：无损 run 按生成请求 / action chunk 计分，episode 耗时由实测每 chunk 耗时换算——
+LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；FastWAM 以 tier-3
+实测 stock episode 1.82 s 按 chunk 耗时比（39/101）折算。
 </sub>
 
-> **How to read these numbers**: everything was measured on the reference machine (one
-> GB200 / NVIDIA Grace ARM CPU). Speedups are hardware-specific — on a different machine
-> the bottleneck moves, and so does the achievable multiplier; the only thing that
-> transfers is the acceptance gate (the stock engine graded against itself ≈ 1.00×).
-> **Lossless** = tier-2 `token_exact` (bit-identical outputs); **near-lossless** = the
-> tier-1 tolerance gate (1e-4) or a tight budget against the seed's own output; **lossy** =
-> tier-3 `quality_budget` (outputs may change within success-rate / RMSE / accuracy budgets).
+> **怎么读这些数字**：全部为参考机（单卡 GB200 / NVIDIA Grace ARM CPU）实测。加速比是硬件特定的——
+> 换一台机器，瓶颈位置变了，可达倍数也会变；可跨机器迁移的只有验收门（stock 引擎自测自
+> ≈ 1.00×）。**无损** = tier-2 `token_exact`（输出逐位一致）；**近无损** = tier-1
+> 容差门（1e-4）或对种子自身输出的紧预算；**有损** = tier-3 `quality_budget`
+> （成功率 / RMSE / 精度等预算内允许改变输出）。
 
-## Running it (all delegated to an agent)
+## 运行（全部交给 agent）
 
-You don't need to read the install docs yourself. Install an agent with shell access
-(Claude Code recommended) and paste the prompts below to it in order.
+你不需要亲手读安装文档。装好一个有 shell 权限的 agent（推荐 Claude Code），把下面的
+提示词按顺序丢给它即可。
 
-> **Plan & model advice**: the Aliyun Bailian agent plan (personal Pro tier) is recommended;
-> Zhipu is an option; Claude / OpenAI if your budget allows; ByteDance plans are not
-> recommended (poor stability). Use **Qwen4-max-class models at the highest reasoning
-> effort (xhigh/max) for environment building**; switch **evolution sub-sessions** to cheap
-> models like DeepSeek-Flash (also at max effort).
+> **套餐与模型建议**：推荐阿里云百炼 agent plan（个人 Pro 档）；智谱可选；预算充足可上
+> Claude / OpenAI；不推荐字节套餐（稳定性差）。**建环境**用 Qwen4-max 等 max 档模型
+> （推理档位 xhigh/max）；**进化子会话**切 DeepSeek-Flash 等便宜模型（档位同样拉满）。
 
-### ① Build the framework environment
+### ① 构建总环境
 
-The framework environment = the framework itself (Python ≥3.11 + git + uv + Claude CLI +
-framework venv), shared by all tasks. All install clues live in [`SETUP.md`](SETUP.md).
-Tell your agent:
+总环境 = 框架本身（Python ≥3.11 + git + uv + Claude CLI + 框架 venv），所有任务共享。
+安装线索都在 [`SETUP.md`](SETUP.md) 里，对 agent 说：
 
-> There is an RSI system in `<repo path>`. First take a look at what it is. Then follow the
-> clues in SETUP.md to configure the environment on this machine so the system runs
-> correctly. Note: the original system was installed on a GB200 box, so you may need to
-> adapt it to this machine.
+> `<仓库路径>` 目录有一个 RSI 系统，你先看一下这是个什么玩意。现在我需要你按照
+> SETUP.md 的线索在本机器配置相关环境，使得该系统能够正确运行。注意，原系统是在
+> GB200 的环境中安装的，可能需要你进行一定程度上的适配。
 
-### ② Build the example environment (and start evolving)
+### ② 构建 example 环境（并启动进化）
 
-**Why does each task need its own example environment?** The framework only orchestrates
-and grades; the engine being optimized (vLLM / diffusers / a custom package) and the model
-weights don't live in the framework venv — they're too large to ship with the repo and are
-hardware-specific (GPU arch / CUDA / torch ABI), so they must be rebuilt on your machine
-per `examples/<case>/ENV.md`. More importantly, evolution needs **hot modification**: an
-agent's changes must take effect inside the running engine, not through a reinstall.
-That's what the example's two modification surfaces provide — a **Python overlay**
-(import-time shadowing of upstream modules) + **CUDA kernels** (compiled by nvcc for the
-local arch, loaded via ctypes). Building the example environment means wiring up this
-interface and pointing the private grader at it.
+**为什么每个任务还要单独构建 example 环境？** 框架只负责编排和评分，被优化的引擎
+（vLLM / diffusers / 自研包）和模型权重并不在框架 venv 里——它们太大，无法随仓库分发，
+而且与硬件强相关（GPU 架构 / CUDA / torch ABI），必须在你的机器上按
+`examples/<case>/ENV.md` 重建。更关键的是，进化需要**热修改**：agent 的改动要在引擎
+运行中直接生效，而不是重装引擎。这靠 example 里的两个修改面实现——**Python overlay**
+（import 影子覆盖上游模块）+ **CUDA kernels**（nvcc 按本机架构编译、ctypes 加载）。
+构建 example 环境，就是搭好这套接口，并把私有评分器指向它。
 
-Each example's `ENV.md` is its environment spec card (pinned versions, hardware gates,
-asset sources, build/warm/verify commands); the generic process is in
-[`examples/ENGINE_ENV.md`](examples/ENGINE_ENV.md). Tell your agent:
+每个 example 的 `ENV.md` 是环境卡（锁定版本、硬件门、权重来源、build/warm/verify 命令），
+通用流程见 [`examples/ENGINE_ENV.md`](examples/ENGINE_ENV.md)。对 agent 说：
 
-> This is the `<task, e.g. LingBot-VA>` task. Follow the clues in `examples/<case>/ENV.md`
-> to set up the acceleration example for `<model>` on this machine's `<GPU model>`. Note:
-> the original system was installed on a GB200, so some recorded timings may differ from
-> this machine's results. Restore an example in which the RSI system can modify CUDA
-> kernels + the Python overlay. Once it's built, start evolving: 20 generations in total,
-> 5 plans and 2 implementations per generation, all early-stopping disabled, and the
-> contract set to token-exact. Use `<xxx_deepseek.json>` — note: only the sub-sessions use
-> this model (a local backend-LLM swap); leave the outer session's model configuration
-> untouched.
+> 这个是 `<任务名，如 LingBot-VA>` 任务。现在我需要你按照 `examples/<case>/ENV.md`
+> 的线索配置针对 `<模型>` 在 `<本机 GPU 型号>` 本机设备上的加速 example。注意，原系统
+> 是在 GB200 上安装的，因此原来的一些测速结果可能与现在本机上的结果不太一样。要求你
+> 恢复出一个可以让 RSI 系统修改 CUDA 算子 + Python overlay 的 example。构建完成后，
+> 你就开始进行进化：一共进化 20 gen，每代产生 5 个 plans 以及 2 个 implementations，
+> 关闭一切早停机制。进化的契约选择逐 token 一致。请使用 `<xxx_deepseek.json>`——注意，
+> 子 session 启动的时候才使用这个模型，局部修改 backend LLM。
 
-Before evolution starts, the agent must pass the **acceptance gate**: `driver --check`
-grades the stock engine against itself and must read ≈1.00× — that's what makes the
-environment self-consistent (this step costs no tokens). Once running: watch progress with
-`tail -f <run_dir>/status.txt`; stop = interrupt the process; resume = re-run against the
-same `--run-dir`; extract champions with `examples/extract_champion.py`.
+进化启动前 agent 必须先过**验收门**：`driver --check` 让 stock 引擎自测自，读 ≈1.00×
+才说明环境自洽（这一步不花 token）。跑起来之后：看进度 `tail -f <run_dir>/status.txt`；
+停止 = 中断进程；续跑 = 对同一 `--run-dir` 重跑；冠军提取用
+`examples/extract_champion.py`。
 
-## Building your own acceleration example
+## 构建你自己的加速 example
 
-Want to accelerate your own infra? An example is five things (copy the structure of
-[`examples/lingbot_va/`](examples/lingbot_va/) or [`examples/fastwam/`](examples/fastwam/)):
+想加速你自己的 infra？一个 example 就是五样东西（照
+[`examples/lingbot_va/`](examples/lingbot_va/) 或 [`examples/fastwam/`](examples/fastwam/)
+抄结构）：
 
-1. **`seed/`** — the starting git repo: an overlay finder (shadows the target engine
-   package) + an empty `overlay/` (Python/Triton surface) + `kernels/` (CUDA/C++ surface)
-   + `bench.py`, a local A/B harness;
-2. **`grader/`** — the private grader: random prompt draws, a token-level quality gate,
-   A-B-A paired timing, geomean speedup (hidden from the agents);
-3. **`taskdata/`** — the private prompt pool + frozen stock reference digests (generated
-   by `make_refdata.py`);
-4. **`task.yaml`** — the contract (`equivalence: token_exact`), scored/off-spec shapes,
-   grader args, audit & watchdog, sentinels, sub-session model config;
-5. **`ENV.md` + lock file** — the environment spec card, so anyone (or any agent) can
-   rebuild it on any machine.
+1. **`seed/`** —— 进化起点的 git 仓库：overlay finder（影子覆盖目标引擎包）+ 空的
+   `overlay/`（Python/Triton 修改面）+ `kernels/`（CUDA/C++ 修改面）+ `bench.py`
+   本地 A/B 自测 harness；
+2. **`grader/`** —— 私有评分器：随机抽题、token 级质量门、A-B-A 配对测速、几何平均
+   加速比（对 agent 保密）；
+3. **`taskdata/`** —— 私有题库 + 冻结的 stock 参考摘要（`make_refdata.py` 生成）；
+4. **`task.yaml`** —— 契约（`equivalence: token_exact`）、计分/off-spec shapes、
+   grader 参数、审计与看门狗、sentinels、子会话模型配置；
+5. **`ENV.md` + 锁定文件** —— 引擎环境卡，让别人（或 agent）能在任何机器上重建。
 
-**Choosing a contract**: lossless `token_exact` has the hardest gate and the cheapest
-grading (sha256 comparison) — good for getting started; lossy `quality_budget` needs a real
-quality metric (LIBERO success rate, benchmark accuracy, …) and costs more to grade, but
-unlocks the big levers — fewer steps / quantization / caching. The 400× above came from
-lossy evolution within a success-rate budget.
+**契约怎么选**：无损 `token_exact` 的门最硬、评分最快（sha256 比对），适合先跑通；
+有损 `quality_budget` 需要真实质量指标（LIBERO 成功率、benchmark 精度等），评分更贵，
+但解锁少步数 / 量化 / 缓存这类大杠杆——上表的 400× 就来自成功率预算内的有损进化。
 
-Tell your agent:
+对 agent 说：
 
-> I want to losslessly accelerate `<model>` on `<device>` running `<inference
-> framework/engine>`. Following the structure of `examples/lingbot_va/`, build a new
-> acceleration example under `examples/<my_case>/`: set up the engine environment per the
-> ENV.md conventions and write its spec card; build the two hot-modification surfaces in
-> seed/ (Python overlay + CUDA kernels; shapes they don't cover must fall back to the
-> stock path); write the private grader (random prompts, token-exact quality gate, A-B-A
-> paired timing); freeze the stock references with make_refdata.py; write task.yaml
-> (token_exact contract, off-spec shapes, audit). Acceptance criterion: `driver --check`
-> reads ≈1.00×. Once it passes, start evolving: 20 generations, 5 plans + 2 implementations
-> per generation, all early-stopping disabled, sub-sessions on `<settings.json>`.
+> 我想无损加速 `<模型>` 在 `<设备>` 上基于 `<推理框架/引擎>` 的推理。请参考
+> `examples/lingbot_va/` 的结构，在 `examples/<my_case>/` 下为我构建一个新的加速
+> example：按 ENV.md 规范搭好引擎环境并写出环境卡；在 seed/ 里搭好 Python overlay +
+> CUDA kernels 两个热修改面（未覆盖的形状必须回退 stock 路径）；写私有 grader（随机
+> 抽题、逐 token 质量门、A-B-A 配对测速）；用 make_refdata.py 冻结 stock 参考；写好
+> task.yaml（契约 token_exact、off-spec shapes、审计）。验收标准：`driver --check`
+> 读 ≈1.00×。通过后开始进化：20 gen，每代 5 plans + 2 implementations，关闭一切早停，
+> 子会话用 `<settings.json>`。
 
-## Docs
+## 文档
 
-| Doc | Scope |
+| 文档 | 内容 |
 |---|---|
-| [`SETUP.md`](SETUP.md) | Framework environment setup (written for agents) |
-| [`examples/ENGINE_ENV.md`](examples/ENGINE_ENV.md) | Generic engine-environment runbook + pitfall catalog |
-| `examples/<case>/ENV.md` / `README.md` | Per-task environment card / workload & contract |
+| [`SETUP.md`](SETUP.md) | 总环境安装（写给 agent） |
+| [`examples/ENGINE_ENV.md`](examples/ENGINE_ENV.md) | 引擎环境通用 runbook + 坑表 |
+| `examples/<case>/ENV.md` / `README.md` | 每任务环境卡 / workload 与契约 |
