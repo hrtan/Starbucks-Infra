@@ -61,7 +61,7 @@ in the tables come from these):
 
 ### 🤖 Robotics
 
-**Lossless (`token_exact`: bit-identical outputs)**
+**Lossless (`token_exact`: output-token-identical)**
 
 | Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
 |---|---|---|---|---|---|---|
@@ -114,7 +114,7 @@ in total.<br>
 ⁵ Derived values: lossless runs are scored per generation request / action chunk; episode
 times are converted from measured per-chunk times — LingBot-VA uses the LIBERO-Long average
 of 22.85 chunks/ep (914 chunks / 40 ep); FastWAM scales the tier-3 measured stock episode
-(1.82 s) by the chunk-time ratio (39/101).
+(1.82 s) by the chunk-time ratio (39/101).  
 </sub>
 
 > **How to read these numbers**: everything was measured on the reference machine (one
