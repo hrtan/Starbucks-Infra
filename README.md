@@ -83,7 +83,7 @@ in the tables come from these):
 |---|---|---|---|---|---|---|
 | Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | PyTorch eager + C kernels | **3.05×** | 4.6 → 16.0 tok/s (b1) | v2 | TODO |
 | Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | llama.cpp | **2.45×**² | 10.7 → 38.3 tok/s (b1 long generation) | v2 | TODO |
-| Ling-Tiny-3 (8B-MoE) | Macbook Air M5 | Metal + MLX | **3×**² | 50 → 160 tok/s | v2 | TODO |
+| Ling-Tiny-3 (8B-MoE) | Macbook Air M5 | Metal + MLX | **3×** | 50 → 160 tok/s | v2 | TODO |
 | Qwen3.8-Flash-Next (NVFP4) | GB200 | vLLM 0.32 | **1.13×** (fully lossless) | 4k prefill: ≈8.5k → 10.2k tok/s (1.20×)<br>16k decode: ≈343 → 397 tok/s (1.16×) | v3 | TODO |
 
 **Lossy (accuracy budget)**
