@@ -119,9 +119,10 @@ of 22.85 chunks/ep (914 chunks / 40 ep); FastWAM scales the tier-3 measured stoc
 (1.82 s) by the chunk-time ratio (39/101).<br>
 ⁶ The gate only checks LIBERO-10 tasks {3,5} × 20 eps (100%/100% in-gate); full 40-task
 LIBERO: 95.60% vs stock 96.70% (−1.10 pt), LIBERO-Pro2.0 −0.3 pt. A perfect in-gate score
-does not imply out-of-gate performance — pick the champion for your deployment distribution
-(`v4/examples/fastwam_quality/COMPARISON.md`).
+does not imply out-of-gate performance — pick the champion for your deployment distribution.
 </sub>
+
+---
 
 > **How to read these numbers**: everything was measured on the reference machine (one
 > GB200 / NVIDIA Grace ARM CPU). Speedups are hardware-specific — on a different machine
