@@ -214,5 +214,4 @@ LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；Fast
 |---|---|
 | [`SETUP.md`](SETUP.md) | 总环境安装（写给 agent） |
 | [`examples/ENGINE_ENV.md`](examples/ENGINE_ENV.md) | 引擎环境通用 runbook + 坑表 |
-| `examples/<case>/ENV.md` / `README.md` | 每任务环境卡 / workload 与契约 |
-| [`报告/Bayesian-RSI-推理系统加速.html`](报告/Bayesian-RSI-推理系统加速.html) | 完整报告：实测战绩 + 进化阶梯 + 工程设计 |
+| `examples/<case>/ENV.md` / `README.md` | 每任务环境卡 / workload 与契约 | 
