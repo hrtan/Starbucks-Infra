@@ -65,15 +65,15 @@ in the tables come from these):
 
 | Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
 |---|---|---|---|---|---|---|
-| LingBot-VA (LIBERO-Long video-action world model) | GB200 | `wan_va` (PyTorch DiT) | **8.77×** (reached in 5 gens) | episode inference: ≈197 s → ≈22 s⁵ | v3 | — |
-| FastWAM (LIBERO world-action model) | GB200 | `fastwam` (PyTorch MoT) | **2.57×** | episode inference: 1.82 s → ≈0.70 s⁵ | v3 | — |
+| LingBot-VA (LIBERO-Long video-action world model) | GB200 | `wan_va` (PyTorch DiT) | **8.77×** (reached in 5 gens) | episode inference: ≈197 s → ≈22 s⁵ | v3 | TODO |
+| FastWAM (LIBERO world-action model) | GB200 | `fastwam` (PyTorch MoT) | **2.57×** | episode inference: 1.82 s → ≈0.70 s⁵ | v3 | TODO |
 
 **Lossy (tier-3: LIBERO success-rate budget, graded on real rollouts)**
 
 | Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
 |---|---|---|---|---|---|---|
-| LingBot-VA (LIBERO-Long) | GB200 | `wan_va` | **400.6×** (gen 48, 494 calls) | episode inference: 285.1 s → 0.71 s¹ | v3 | — |
-| FastWAM (LIBERO-10) | GB200 | `fastwam` | **6.75×** (gated SR 100% → 100%⁶) | episode inference: 1.82 s → 0.27 s | v4 | — |
+| LingBot-VA (LIBERO-Long) | GB200 | `wan_va` | **400.6×** (gen 48, 494 calls) | episode inference: 285.1 s → 0.71 s¹ | v3 | TODO |
+| FastWAM (LIBERO-10) | GB200 | `fastwam` | **6.75×** (gated SR 100% → 100%⁶) | episode inference: 1.82 s → 0.27 s | v4 | TODO |
 
 ### 💬 LLM
 
@@ -81,16 +81,17 @@ in the tables come from these):
 
 | Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
 |---|---|---|---|---|---|---|
-| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | PyTorch eager + C kernels | **3.05×** | 4.6 → 16.0 tok/s (b1) | v2 | — |
-| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | llama.cpp | **2.45×**² | 10.7 → 38.3 tok/s (b1 long generation) | v2 | — |
-| Qwen3.8-Flash-Next (NVFP4) | GB200 | vLLM 0.32 | **1.13×** (fully lossless) | 4k prefill: ≈8.5k → 10.2k tok/s (1.20×)<br>16k decode: ≈343 → 397 tok/s (1.16×) | v3 | — |
+| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | PyTorch eager + C kernels | **3.05×** | 4.6 → 16.0 tok/s (b1) | v2 | TODO |
+| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | llama.cpp | **2.45×**² | 10.7 → 38.3 tok/s (b1 long generation) | v2 | TODO |
+| Ling-Tiny-3 (8B-MoE) | Macbook Air M5 | Metal + MLX | **3×**² | 50 → 160 tok/s | v2 | TODO |
+| Qwen3.8-Flash-Next (NVFP4) | GB200 | vLLM 0.32 | **1.13×** (fully lossless) | 4k prefill: ≈8.5k → 10.2k tok/s (1.20×)<br>16k decode: ≈343 → 397 tok/s (1.16×) | v3 | TODO |
 
 **Lossy (accuracy budget)**
 
 | Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
 |---|---|---|---|---|---|---|
-| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | llama.cpp | **4.45×**³ (accuracy 100%) | 2.7 → 12.3 tok/s (b1) | v3 | — |
-| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | PyTorch eager + C kernels | **3.64×** (MMLU budget 0%, lossless in practice) | 3.1 → 10.7 tok/s (b1) | v2 | — |
+| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | llama.cpp | **4.45×**³ (accuracy 100%) | 2.7 → 12.3 tok/s (b1) | v3 | TODO |
+| Qwen2.5-0.5B | ARM CPU (NVIDIA Grace, 1 thread) | PyTorch eager + C kernels | **3.64×** (MMLU budget 0%, lossless in practice) | 3.1 → 10.7 tok/s (b1) | v2 | TODO |
 
 ### 🎬 Content generation
 
@@ -98,8 +99,8 @@ in the tables come from these):
 
 | Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
 |---|---|---|---|---|---|---|
-| MiniMax-H3 (SOTA 4-step deployment, video+audio) | GB200 | vLLM-Omni + FastH3-VSA | **22.2×** vs original stock⁴ | 1344×768 12s video: 566 s → 25.5 s | v3 | — |
-| Qwen-Image-2.1 | GB200 | diffusers | **3.04×** (LPIPS + CLIP perceptual budget) | 1024² 20-step image: 1.67 s → 0.44 s | v3 | — |
+| MiniMax-H3 (SOTA 4-step deployment, video+audio) | GB200 | vLLM-Omni + FastH3-VSA | **22.2×** vs original stock⁴ | 1344×768 12s video: 566 s → 25.5 s | v3 | TODO |
+| Qwen-Image-2.1 | GB200 | diffusers | **3.04×** (LPIPS + CLIP perceptual budget) | 1024² 20-step image: 1.67 s → 0.44 s | v3 | TODO |
 
 <sub>
 ¹ Episode inference time (simulator excluded), equivalent to 12.5 s → 31 ms per chunk;
