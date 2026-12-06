@@ -34,7 +34,7 @@ accelerate **any model + any device + any inference framework**. We don't rely o
 expensive LLMs like Claude or OpenAI — the cheapest models at current pricing
 (**qwen-3.8-flash / qwen4-35B-A3B / DeepSeek-v4.1-Flash**, etc.) are all you need. 
 
-## Evolution results
+## Evolution results (with DeepSeek-v4.1-Flash as backend claude-code llm)
 
 Split by domain; within each domain, **lossless/near-lossless** and **lossy (quality-budget)**
 results are kept separate. Units in "Before → After" are unified: **Robotics = episode
