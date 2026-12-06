@@ -14,7 +14,7 @@
   <a href="#文档">文档</a>
 </p>
 
-**Starbucks-Infra**（代码包名 `bayes-evolve`）是一个**构建在 Claude Code 之上的 harness
+**Starbucks-Infra** 是一个**构建在 Claude Code 之上的 harness
 系统**，使命是：**用最低的成本，系统性地加速你手里任意「模型 × 推理框架 × 设备」组合的
 推理**——vLLM、llama.cpp、diffusers、自研世界模型，都可以是优化目标。它把便宜的大模型
 agent 组织成一代代的进化循环，以**实测墙钟加速比**为唯一分数。主线是**无损**（输出逐
@@ -190,9 +190,9 @@ LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；Fast
 
 **契约怎么选**：无损 `token_exact` 的门最硬、评分最快（sha256 比对），适合先跑通；
 有损 `quality_budget` 需要真实质量指标（LIBERO 成功率、benchmark 精度等），评分更贵，
-但解锁少步数 / 量化 / 缓存这类大杠杆——上表的 400× 就来自成功率预算内的有损进化。
+但解锁少步数 / 量化 / 缓存这类大杠杆——上表的 400× 就来自成功率预算内的有损进化。我们建议，任务数据（task data）与评分器测试用例（grader test cases）的选择应具备充分的多样性，并覆盖不同长度的输入与输出。此举旨在避免速度优化过程中的过拟合现象，并有效检验质量门（Quality Gate）是否被击穿。
 
-对 agent 说：
+例如，你可以把下面参考内容提交给 agent，让其帮你完成example构建：
 
 > 我想无损加速 `<模型>` 在 `<设备>` 上基于 `<推理框架/引擎>` 的推理。请参考
 > `examples/lingbot_va/` 的结构，在 `examples/<my_case>/` 下为我构建一个新的加速
@@ -201,7 +201,9 @@ LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；Fast
 > 抽题、逐 token 质量门、A-B-A 配对测速）；用 make_refdata.py 冻结 stock 参考；写好
 > task.yaml（契约 token_exact、off-spec shapes、审计）。验收标准：`driver --check`
 > 读 ≈1.00×。通过后开始进化：20 gen，每代 5 plans + 2 implementations，关闭一切早停，
-> 子会话用 `<settings.json>`。
+> 子会话用 `<settings.json>`。任务数据（task data）与评分器测试用例（grader test cases）
+> 的选择应具备充分的多样性，并覆盖不同长度的输入与输出。此举旨在避免速度优化过程中的过拟合现象，
+> 并有效检验质量门（Quality Gate）是否被击穿。
 
 ## 文档
 
