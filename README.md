@@ -61,7 +61,7 @@ in the tables come from these):
 
 ### 🤖 Robotics
 
-**Lossless (`token_exact`: output-token-identical)**
+**Lossless (`token_exact`: bit-identical outputs)**
 
 | Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
 |---|---|---|---|---|---|---|
@@ -73,7 +73,7 @@ in the tables come from these):
 | Model | Device | Framework | Speedup | Before → After (measured) | Version | Trajectory / champion download |
 |---|---|---|---|---|---|---|
 | LingBot-VA (LIBERO-Long) | GB200 | `wan_va` | **400.6×** (gen 48, 494 calls) | episode inference: 285.1 s → 0.71 s¹ | v3 | — |
-| FastWAM (LIBERO-10) | GB200 | `fastwam` | **6.75×** (success rate 100% → 100%) | episode inference: 1.82 s → 0.27 s | v4 | — |
+| FastWAM (LIBERO-10) | GB200 | `fastwam` | **6.75×** (gated SR 100% → 100%⁶) | episode inference: 1.82 s → 0.27 s | v4 | — |
 
 ### 💬 LLM
 
@@ -103,8 +103,10 @@ in the tables come from these):
 
 <sub>
 ¹ Episode inference time (simulator excluded), equivalent to 12.5 s → 31 ms per chunk;
-gate: LIBERO-Long success-rate drop ≤5 points (measured 85%→85%, 90%→100%). Champion
-package: `examples/lingbot_va_quality/champions/400x/`.<br>
+gate: LIBERO-Long success-rate drop ≤5 points (measured 85%→85%, 90%→100%).
+Generalization: on libero_10 the 400× champion gains +1 pt; on libero_90 (partly OOD)
+the 347× champion is best (−1.0 pt) while 400× drops 3.7 pt. Champion package:
+`examples/lingbot_va_quality/champions/400x/`.<br>
 ² Decode-step geomean metric; end-to-end paired re-measurement ≈2.0×.<br>
 ³ Stacked evolution: seeded from the v2 lossless champion (2.45×); accuracy-gate budget 5%,
 measured 100%.<br>
@@ -114,14 +116,12 @@ in total.<br>
 ⁵ Derived values: lossless runs are scored per generation request / action chunk; episode
 times are converted from measured per-chunk times — LingBot-VA uses the LIBERO-Long average
 of 22.85 chunks/ep (914 chunks / 40 ep); FastWAM scales the tier-3 measured stock episode
-(1.82 s) by the chunk-time ratio (39/101).  
+(1.82 s) by the chunk-time ratio (39/101).<br>
+⁶ The gate only checks LIBERO-10 tasks {3,5} × 20 eps (100%/100% in-gate); full 40-task
+LIBERO: 95.60% vs stock 96.70% (−1.10 pt), LIBERO-Pro2.0 −0.3 pt. A perfect in-gate score
+does not imply out-of-gate performance — pick the champion for your deployment distribution
+(`v4/examples/fastwam_quality/COMPARISON.md`).
 </sub>
-
-
----
-
-
-
 
 > **How to read these numbers**: everything was measured on the reference machine (one
 > GB200 / NVIDIA Grace ARM CPU). Speedups are hardware-specific — on a different machine
@@ -130,6 +130,21 @@ of 22.85 chunks/ep (914 chunks / 40 ep); FastWAM scales the tier-3 measured stoc
 > **Lossless** = tier-2 `token_exact` (bit-identical outputs); **near-lossless** = the
 > tier-1 tolerance gate (1e-4) or a tight budget against the seed's own output; **lossy** =
 > tier-3 `quality_budget` (outputs may change within success-rate / RMSE / accuracy budgets).
+
+### 📈 Evolution ladders
+
+Best-so-far speedup per generation, plotted from each run's own `progress.csv`. Click any
+chart to open the full report with sources and paths.
+
+<p align="center">
+  <a href="报告/Bayesian-RSI-推理系统加速.html"><img src="assets/ladder-lingbot.svg" width="49%" alt="LingBot-VA: 49 generations to 400.6×"/></a>
+  <a href="报告/Bayesian-RSI-推理系统加速.html"><img src="assets/ladder-fastwam.svg" width="49%" alt="FastWAM: lossless 16 gens + quality 40 gens to 6.75×"/></a>
+</p>
+<p align="center">
+  <a href="报告/Bayesian-RSI-推理系统加速.html"><img src="assets/ladder-arm-cpu.svg" width="49%" alt="ARM-CPU decode: lossless tier-1, then easy gate 4.45× / MATH gate 2.47×"/></a>
+  <a href="报告/Bayesian-RSI-推理系统加速.html"><img src="assets/ladder-qwen-image.svg" width="49%" alt="Qwen-Image: 50 generations to 3.04× under the LPIPS+CLIP gate"/></a>
+</p>
+<p align="center"><sub>Top-left LingBot-VA (49 gens → 400.6×) · top-right FastWAM (tier-2 16 gens + tier-3 40 gens → 6.75×) · bottom-left ARM-CPU decode (easy gate 4.45× / MATH strict gate 2.47×) · bottom-right Qwen-Image (50 gens → 3.04×).</sub></p>
 
 ## Running it (all delegated to an agent)
 
@@ -229,3 +244,4 @@ Tell your agent:
 | [`SETUP.md`](SETUP.md) | Framework environment setup (written for agents) |
 | [`examples/ENGINE_ENV.md`](examples/ENGINE_ENV.md) | Generic engine-environment runbook + pitfall catalog |
 | `examples/<case>/ENV.md` / `README.md` | Per-task environment card / workload & contract |
+| [`报告/Bayesian-RSI-推理系统加速.html`](报告/Bayesian-RSI-推理系统加速.html) | Full report: measured results, evolution ladders, engineering design |

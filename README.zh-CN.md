@@ -62,7 +62,7 @@ token 不变）；也支持质量预算内的**有损**进化（成功率 / 精�
 | 模型 | 推理设备 | 推理框架 | 加速比 | 加速前 → 后（实测） | 版本 | trajectory / 冠军下载 |
 |---|---|---|---|---|---|---|
 | LingBot-VA（LIBERO-Long） | GB200 | `wan_va` | **400.6×**（gen 48，494 次调用） | episode 推理：285.1 s → 0.71 s¹ | v3 | — |
-| FastWAM（LIBERO-10） | GB200 | `fastwam` | **6.75×**（成功率 100% → 100%） | episode 推理：1.82 s → 0.27 s | v4 | — |
+| FastWAM（LIBERO-10） | GB200 | `fastwam` | **6.75×**（门内 SR 100% → 100%⁶） | episode 推理：1.82 s → 0.27 s | v4 | — |
 
 ### 💬 LLM
 
@@ -92,7 +92,8 @@ token 不变）；也支持质量预算内的**有损**进化（成功率 / 精�
 
 <sub>
 ¹ episode 推理耗时（不含模拟器），折合 12.5 s → 31 ms／chunk；门为 LIBERO-Long
-成功率降 ≤5 点（实测 85%→85%、90%→100%）。冠军包见
+成功率降 ≤5 点（实测 85%→85%、90%→100%）。泛化：libero_10 上 400× 冠军 +1pt；
+libero_90（部分 OOD）347× 冠军最优（−1.0pt），400× 掉 3.7pt。冠军包见
 `examples/lingbot_va_quality/champions/400x/`。<br>
 ² decode-step 几何平均指标；端到端配对复测约 2.0×。<br>
 ³ 叠加进化：种子为 v2 无损冠军（2.45×）；精度门预算 5%，实测 100%。<br>
@@ -100,7 +101,10 @@ token 不变）；也支持质量预算内的**有损**进化（成功率 / 精�
 （39.9 s → 25.5 s），合计对原始 stock 22.2×。<br>
 ⁵ 换算值：无损 run 按生成请求 / action chunk 计分，episode 耗时由实测每 chunk 耗时换算——
 LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；FastWAM 以 tier-3
-实测 stock episode 1.82 s 按 chunk 耗时比（39/101）折算。
+实测 stock episode 1.82 s 按 chunk 耗时比（39/101）折算。<br>
+⁶ 门只查 LIBERO-10 tasks{3,5}×20 eps（门内 100%/100%）；全量 40 任务 LIBERO：
+95.60% vs stock 96.70%（−1.10pt），LIBERO-Pro2.0 −0.3pt。门内满分不代表门外表现，
+冠军应按部署分布选（详见 `v4/examples/fastwam_quality/COMPARISON.md`）。
 </sub>
 
 > **怎么读这些数字**：全部为参考机（单卡 GB200 / NVIDIA Grace ARM CPU）实测。加速比是硬件特定的——
@@ -108,6 +112,21 @@ LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；Fast
 > ≈ 1.00×）。**无损** = tier-2 `token_exact`（输出逐位一致）；**近无损** = tier-1
 > 容差门（1e-4）或对种子自身输出的紧预算；**有损** = tier-3 `quality_budget`
 > （成功率 / RMSE / 精度等预算内允许改变输出）。
+
+### 📈 进化阶梯
+
+逐代 best-so-far 加速比，数据来自各 run 自己的 `progress.csv`。点击任意图打开完整报告
+（含出处与路径）。
+
+<p align="center">
+  <a href="报告/Bayesian-RSI-推理系统加速.html"><img src="assets/ladder-lingbot.svg" width="49%" alt="LingBot-VA 49 代进化阶梯至 400.6×"/></a>
+  <a href="报告/Bayesian-RSI-推理系统加速.html"><img src="assets/ladder-fastwam.svg" width="49%" alt="FastWAM 无损 16 代 + 质量 40 代至 6.75×"/></a>
+</p>
+<p align="center">
+  <a href="报告/Bayesian-RSI-推理系统加速.html"><img src="assets/ladder-arm-cpu.svg" width="49%" alt="ARM-CPU 解码：无损 tier-1 → 易门 4.45× / MATH 严门 2.47×"/></a>
+  <a href="报告/Bayesian-RSI-推理系统加速.html"><img src="assets/ladder-qwen-image.svg" width="49%" alt="Qwen-Image 50 代进化阶梯至 3.04×"/></a>
+</p>
+<p align="center"><sub>左上 LingBot-VA（49 代 → 400.6×）· 右上 FastWAM（tier-2 16 代 + tier-3 40 代 → 6.75×）· 左下 ARM-CPU 解码（易门 4.45× / MATH 严门 2.47×）· 右下 Qwen-Image（50 代 → 3.04×）。</sub></p>
 
 ## 运行（全部交给 agent）
 
@@ -191,3 +210,4 @@ LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；Fast
 | [`SETUP.md`](SETUP.md) | 总环境安装（写给 agent） |
 | [`examples/ENGINE_ENV.md`](examples/ENGINE_ENV.md) | 引擎环境通用 runbook + 坑表 |
 | `examples/<case>/ENV.md` / `README.md` | 每任务环境卡 / workload 与契约 |
+| [`报告/Bayesian-RSI-推理系统加速.html`](报告/Bayesian-RSI-推理系统加速.html) | 完整报告：实测战绩 + 进化阶梯 + 工程设计 |
