@@ -105,8 +105,10 @@ LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；Fast
 实测 stock episode 1.82 s 按 chunk 耗时比（39/101）折算。<br>
 ⁶ 门只查 LIBERO-10 tasks{3,5}×20 eps（门内 100%/100%）；全量 40 任务 LIBERO：
 95.60% vs stock 96.70%（−1.10pt），LIBERO-Pro2.0 −0.3pt。门内满分不代表门外表现，
-冠军应按部署分布选（详见 `v4/examples/fastwam_quality/COMPARISON.md`）。
+冠军应按部署分布选。
 </sub>
+
+---
 
 > **怎么读这些数字**：全部为参考机（单卡 GB200 / NVIDIA Grace ARM CPU）实测。加速比是硬件特定的——
 > 换一台机器，瓶颈位置变了，可达倍数也会变；可跨机器迁移的只有验收门（stock 引擎自测自
