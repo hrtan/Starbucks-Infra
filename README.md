@@ -249,4 +249,3 @@ Tell your agent to build your own evolving example:
 | [`SETUP.md`](SETUP.md) | Framework environment setup (written for agents) |
 | [`examples/ENGINE_ENV.md`](examples/ENGINE_ENV.md) | Generic engine-environment runbook + pitfall catalog |
 | `examples/<case>/ENV.md` / `README.md` | Per-task environment card / workload & contract |
-| [`报告/Bayesian-RSI-推理系统加速.html`](报告/Bayesian-RSI-推理系统加速.html) | Full report: measured results, evolution ladders, engineering design |
