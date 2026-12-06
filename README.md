@@ -16,8 +16,8 @@
 
 **Starbucks-Infra** is a **harness system built on top of
 Claude Code**. Its mission: **systematically accelerate inference for any model ×
-framework × device combination you run, at minimal cost** — vLLM, llama.cpp, diffusers,
-or a custom world model can all be the target. It organizes cheap LLM agents into a
+framework × device combination you run, at minimal cost** — vLLM, llama.cpp, diffusers, MLX, 
+or a custom model inference package can all be the target. It organizes cheap LLM agents into a
 generational evolution loop, scored solely on **measured wall-clock speedup**. The
 mainline is **lossless** (output tokens unchanged); **lossy** evolution within a quality
 budget is also supported (success rate / accuracy / perceptual metrics stay within budget).
@@ -32,7 +32,7 @@ this workload spends its time, then attack only what sits on the critical path. 
 is to give everyone **their own infra engineer** — for the cost of one Starbucks,
 accelerate **any model + any device + any inference framework**. We don't rely on
 expensive LLMs like Claude or OpenAI — the cheapest models at current pricing
-(**qwen-3.8-flash / qwen4-35B-A3B / DeepSeek-v4.1-Flash**, etc.) are all you need.
+(**qwen-3.8-flash / qwen4-35B-A3B / DeepSeek-v4.1-Flash**, etc.) are all you need. 
 
 ## Evolution results
 
