@@ -133,7 +133,7 @@ does not imply out-of-gate performance — pick the champion for your deployment
 > tier-1 tolerance gate (1e-4) or a tight budget against the seed's own output; **lossy** =
 > tier-3 `quality_budget` (outputs may change within success-rate / RMSE / accuracy budgets).
 
-### 📈 Evolution ladders
+### 📈 Evolution ladders (with DeepSeek-v4.1-Flash as backend claude-code llm)
 
 Best-so-far speedup per generation, plotted from each run's own `progress.csv`. Click any
 chart to open the full report with sources and paths.
