@@ -56,7 +56,7 @@ in the tables come from these):
   engine is reproducible.
 - **tier-3 · quality budget (lossy)**: outputs may change, but a set of **hard benchmark
   problems** guards quality — success rate / accuracy / perceptual metrics must not fall
-  outside the budget (e.g., LIBERO success-rate drop ≤5 points, zero MMLU loss). The
+  outside the budget (e.g., LIBERO success-rate drop ≤5 points, zero MATH/HumanEval/JobBench acc loss). The
   biggest speedups come from this tier.
 
 ### 🤖 Robotics
