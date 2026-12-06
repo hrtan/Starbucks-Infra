@@ -14,7 +14,7 @@
   <a href="#docs">Docs</a>
 </p>
 
-**Starbucks-Infra** (code package `bayes-evolve`) is a **harness system built on top of
+**Starbucks-Infra** is a **harness system built on top of
 Claude Code**. Its mission: **systematically accelerate inference for any model ×
 framework × device combination you run, at minimal cost** — vLLM, llama.cpp, diffusers,
 or a custom world model can all be the target. It organizes cheap LLM agents into a
