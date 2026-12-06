@@ -223,9 +223,9 @@ Want to accelerate your own infra? An example is five things (copy the structure
 grading (sha256 comparison) — good for getting started; lossy `quality_budget` needs a real
 quality metric (LIBERO success rate, benchmark accuracy, …) and costs more to grade, but
 unlocks the big levers — fewer steps / quantization / caching. The 400× above came from
-lossy evolution within a success-rate budget.
+lossy evolution within a success-rate budget. We recommend that the task data and grader test cases be sufficiently diverse and cover a wide range of input and output lengths. This will help prevent overfitting during speed optimization and accurately assess whether the Quality Gate has been compromised.
 
-Tell your agent:
+Tell your agent to build your own evolving example:
 
 > I want to losslessly accelerate `<model>` on `<device>` running `<inference
 > framework/engine>`. Following the structure of `examples/lingbot_va/`, build a new
@@ -236,7 +236,10 @@ Tell your agent:
 > paired timing); freeze the stock references with make_refdata.py; write task.yaml
 > (token_exact contract, off-spec shapes, audit). Acceptance criterion: `driver --check`
 > reads ≈1.00×. Once it passes, start evolving: 20 generations, 5 plans + 2 implementations
-> per generation, all early-stopping disabled, sub-sessions on `<settings.json>`.
+> per generation, all early-stopping disabled, sub-sessions on `<settings.json>`. We recommend
+> that the task data and grader test cases be sufficiently diverse and cover a wide range
+> of input and output lengths. This will help prevent overfitting during speed optimization
+> and accurately assess whether the Quality Gate has been compromised.
 
 ## Docs
 
