@@ -114,7 +114,7 @@ LingBot-VA 按 LIBERO-Long 平均 22.85 chunks/ep（914 chunks / 40 ep）；Fast
 > 容差门（1e-4）或对种子自身输出的紧预算；**有损** = tier-3 `quality_budget`
 > （成功率 / RMSE / 精度等预算内允许改变输出）。
 
-### 📈 进化阶梯
+### 📈 进化阶梯 (都是使用 DeepSeek-v4.1-Flash 作为 claude-code 的驱动模型)
 
 逐代 best-so-far 加速比，数据来自各 run 自己的 `progress.csv`。点击任意图打开完整报告
 （含出处与路径）。
